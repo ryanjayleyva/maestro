@@ -1,1 +1,2 @@
 /target
+!templates/**/.claude/settings.local.json

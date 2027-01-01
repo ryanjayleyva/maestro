@@ -1,8 +1,9 @@
 //! Runs the built `maestro` binary and checks exit codes and output streams.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FILES: [&str; 3] = [
@@ -111,4 +112,41 @@ fn a_file_blocking_a_directory_fails_only_that_file() {
         "{stdout}"
     );
     assert_eq!(fs::read_to_string(dir.path().join("docs")).unwrap(), "mine");
+}
+
+#[test]
+fn closed_stdout_is_not_a_panic() {
+    let dir = TempDir::new();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .args(["add", "claude-tmux", "--dir", dir.path().to_str().unwrap()])
+        .stdout(writer)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    for file in FILES {
+        assert!(dir.path().join(file).is_file(), "{file}");
+    }
+}
+
+#[test]
+fn closed_stderr_keeps_the_failure_exit_code() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("docs"), "mine").unwrap();
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .args(["add", "claude-tmux", "--dir", dir.path().to_str().unwrap()])
+        .stderr(writer)
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stdout).contains("added: CLAUDE.md"));
 }

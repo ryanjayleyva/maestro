@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::error::Error;
 
-const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>]";
+const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>]\n       maestro doctor";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Template {
@@ -16,6 +16,7 @@ pub enum Template {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Add { template: Template, dir: PathBuf },
+    Doctor,
 }
 
 /// `args` excludes the program name. `--dir` may appear anywhere.
@@ -45,6 +46,15 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error
 
     let mut positional = positional.into_iter();
     let command = positional.next().ok_or_else(|| usage("missing command"))?;
+    if command == "doctor" {
+        if dir.is_some() {
+            return Err(usage("--dir is only valid with add"));
+        }
+        return match positional.next() {
+            Some(extra) => Err(unexpected(&extra)),
+            None => Ok(Command::Doctor),
+        };
+    }
     if command != "add" {
         return Err(usage(format_args!(
             "unknown command: {}",
@@ -120,6 +130,23 @@ mod tests {
     fn dir_before_template() {
         let parsed = run(&["add", "--dir", "proj", "claude-tmux"]).unwrap();
         assert_eq!(parsed, add("proj"));
+    }
+
+    #[test]
+    fn doctor_takes_no_arguments() {
+        assert_eq!(run(&["doctor"]).unwrap(), Command::Doctor);
+    }
+
+    #[test]
+    fn doctor_rejects_extra_arguments() {
+        let message = usage_message(&["doctor", "claude-tmux"]);
+        assert!(message.contains("unexpected argument: claude-tmux"));
+    }
+
+    #[test]
+    fn doctor_rejects_dir() {
+        let message = usage_message(&["doctor", "--dir", "proj"]);
+        assert!(message.contains("--dir is only valid with add"));
     }
 
     #[test]
@@ -207,9 +234,10 @@ mod tests {
             OsString::from("--dir"),
             raw.clone(),
         ];
-        match parse(args).unwrap() {
-            Command::Add { dir, .. } => assert_eq!(dir.as_os_str().as_bytes(), raw.as_bytes()),
-        }
+        let Command::Add { dir, .. } = parse(args).unwrap() else {
+            panic!("expected an add command");
+        };
+        assert_eq!(dir.as_os_str().as_bytes(), raw.as_bytes());
     }
 
     #[cfg(unix)]

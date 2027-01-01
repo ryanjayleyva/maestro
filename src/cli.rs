@@ -28,6 +28,9 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error
             let value = args
                 .next()
                 .ok_or_else(|| usage("--dir needs a value".into()))?;
+            if value.is_empty() {
+                return Err(usage("--dir must not be empty".into()));
+            }
             if dir.replace(PathBuf::from(value)).is_some() {
                 return Err(usage("--dir given more than once".into()));
             }
@@ -133,6 +136,13 @@ mod tests {
     #[test]
     fn missing_dir_value() {
         assert!(usage_message(&["add", "claude-tmux", "--dir"]).contains("--dir needs a value"));
+    }
+
+    #[test]
+    fn empty_dir_value() {
+        let message = usage_message(&["add", "claude-tmux", "--dir", ""]);
+        assert!(message.contains("--dir must not be empty"));
+        assert!(message.contains(USAGE));
     }
 
     #[test]

@@ -108,9 +108,24 @@ fn write_new(target: &Path, file: &TemplateFile) -> Outcome {
         Err(error) => {
             // Remove the partial file we just created; it is ours to clean up.
             drop(created);
-            let _ = fs::remove_file(&destination);
-            Outcome::Failed(error)
+            let removed = fs::remove_file(&destination);
+            Outcome::Failed(after_cleanup(error, removed, &destination))
         }
+    }
+}
+
+/// The write error is the cause worth reporting; a failed cleanup is added only
+/// because it leaves a partial file the user must remove.
+fn after_cleanup(write_error: io::Error, removed: io::Result<()>, path: &Path) -> io::Error {
+    match removed {
+        Ok(()) => write_error,
+        Err(_) => io::Error::new(
+            write_error.kind(),
+            format!(
+                "{write_error}; a partial file was left at {}",
+                path.display()
+            ),
+        ),
     }
 }
 
@@ -316,6 +331,28 @@ mod tests {
             panic!("expected a failure");
         };
         assert!(error.to_string().contains("docs is a symlink"), "{error}");
+    }
+
+    #[test]
+    fn failed_cleanup_reports_the_partial_file() {
+        let write_error = io::Error::new(io::ErrorKind::StorageFull, "disk full");
+        let removed = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        let error = after_cleanup(write_error, removed, Path::new("/p/CLAUDE.md"));
+
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let message = error.to_string();
+        assert!(message.contains("disk full"), "{message}");
+        assert!(message.contains("/p/CLAUDE.md"), "{message}");
+    }
+
+    #[test]
+    fn successful_cleanup_keeps_the_write_error() {
+        let write_error = io::Error::new(io::ErrorKind::StorageFull, "disk full");
+
+        let error = after_cleanup(write_error, Ok(()), Path::new("/p/CLAUDE.md"));
+
+        assert_eq!(error.to_string(), "disk full");
     }
 
     #[test]

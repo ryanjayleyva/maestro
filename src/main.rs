@@ -4,7 +4,7 @@ mod install;
 mod report;
 mod template;
 
-use cli::Command;
+use cli::{Command, Template};
 use error::Error;
 use install::Outcome;
 use std::process::ExitCode;
@@ -20,8 +20,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<ExitCode, Error> {
-    let Command::Add { dir, .. } = cli::parse(args)?;
-    let results = install::install(&dir)?;
+    let Command::Add { template, dir } = cli::parse(args)?;
+    let results = match template {
+        Template::ClaudeTmux => install::install(&dir)?,
+    };
 
     let report = report::render(&results);
     for line in &report.stdout {

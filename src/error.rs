@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum Error {
+    Usage(String),
     TargetNotFound(PathBuf),
     TargetNotDirectory(PathBuf),
     Io { path: PathBuf, source: io::Error },
@@ -15,6 +16,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Usage(message) => f.write_str(message),
             Error::TargetNotFound(path) => {
                 write!(f, "target directory not found: {}", path.display())
             }
@@ -30,7 +32,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Error::Io { source, .. } => Some(source),
-            Error::TargetNotFound(_) | Error::TargetNotDirectory(_) => None,
+            Error::Usage(_) | Error::TargetNotFound(_) | Error::TargetNotDirectory(_) => None,
         }
     }
 }
@@ -58,6 +60,13 @@ mod tests {
                 "missing path in: {error}"
             );
         }
+    }
+
+    #[test]
+    fn usage_displays_its_message() {
+        let error = Error::Usage("unknown command: x".to_string());
+        assert_eq!(error.to_string(), "unknown command: x");
+        assert!(error.source().is_none());
     }
 
     #[test]

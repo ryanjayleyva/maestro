@@ -1,6 +1,7 @@
 //! Turns raw command-line arguments into a typed `Command`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::path::PathBuf;
 
 use crate::error::Error;
@@ -25,39 +26,47 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error
 
     while let Some(arg) = args.next() {
         if arg == "--dir" {
-            let value = args
-                .next()
-                .ok_or_else(|| usage("--dir needs a value".into()))?;
+            let value = args.next().ok_or_else(|| usage("--dir needs a value"))?;
             if value.is_empty() {
-                return Err(usage("--dir must not be empty".into()));
+                return Err(usage("--dir must not be empty"));
             }
             if dir.replace(PathBuf::from(value)).is_some() {
-                return Err(usage("--dir given more than once".into()));
+                return Err(usage("--dir given more than once"));
             }
         } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
-            return Err(usage(format!("unknown flag: {}", show(&arg))));
+            return Err(usage(format_args!(
+                "unknown flag: {}",
+                arg.to_string_lossy()
+            )));
         } else {
             positional.push(arg);
         }
     }
 
     let mut positional = positional.into_iter();
-    let command = positional
-        .next()
-        .ok_or_else(|| usage("missing command".into()))?;
+    let command = positional.next().ok_or_else(|| usage("missing command"))?;
     if command != "add" {
-        return Err(usage(format!("unknown command: {}", show(&command))));
+        return Err(usage(format_args!(
+            "unknown command: {}",
+            command.to_string_lossy()
+        )));
     }
     let name = positional
         .next()
-        .ok_or_else(|| usage("missing template name".into()))?;
+        .ok_or_else(|| usage("missing template name"))?;
     let template = if name == "claude-tmux" {
         Template::ClaudeTmux
     } else {
-        return Err(usage(format!("unknown template: {}", show(&name))));
+        return Err(usage(format_args!(
+            "unknown template: {}",
+            name.to_string_lossy()
+        )));
     };
     if let Some(extra) = positional.next() {
-        return Err(usage(format!("unexpected argument: {}", show(&extra))));
+        return Err(usage(format_args!(
+            "unexpected argument: {}",
+            extra.to_string_lossy()
+        )));
     }
 
     Ok(Command::Add {
@@ -66,12 +75,8 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error
     })
 }
 
-fn usage(message: String) -> Error {
+fn usage(message: impl Display) -> Error {
     Error::Usage(format!("{message}\n{USAGE}"))
-}
-
-fn show(arg: &OsStr) -> std::borrow::Cow<'_, str> {
-    arg.to_string_lossy()
 }
 
 #[cfg(test)]

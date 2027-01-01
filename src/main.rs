@@ -7,6 +7,7 @@ mod template;
 use cli::{Command, Template};
 use error::Error;
 use install::Outcome;
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -19,7 +20,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<ExitCode, Error> {
+fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
     let Command::Add { template, dir } = cli::parse(args)?;
     let results = match template {
         Template::ClaudeTmux => install::install(&dir)?,

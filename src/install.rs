@@ -283,16 +283,21 @@ mod tests {
         let dir = TempDir::new();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
 
+        // Root ignores directory permissions; probe instead of assuming.
+        let probe = dir.path().join("probe");
+        let privileged = fs::write(&probe, "").is_ok();
+        if privileged {
+            fs::remove_file(&probe).unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: permission checks do not apply to this user");
+            return;
+        }
+
         let results = install_files(dir.path(), FILES).unwrap();
 
         // Restore first so `TempDir` can clean up even if an assert fails.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        // Running as root ignores directory permissions, so only check the
-        // invariant that holds either way: one result per file.
-        assert_eq!(results.len(), FILES.len());
-        if !outcomes(&results).iter().all(|o| *o == "added") {
-            assert_eq!(outcomes(&results), ["failed", "failed"]);
-        }
+        assert_eq!(outcomes(&results), ["failed", "failed"]);
     }
 
     #[cfg(unix)]

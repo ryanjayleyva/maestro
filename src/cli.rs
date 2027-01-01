@@ -124,6 +124,17 @@ mod tests {
     }
 
     #[test]
+    fn flag_first_still_needs_a_command() {
+        assert!(usage_message(&["--dir", "x"]).contains("missing command"));
+    }
+
+    #[test]
+    fn dir_equals_form_is_an_unknown_flag() {
+        let message = usage_message(&["add", "claude-tmux", "--dir=proj"]);
+        assert!(message.contains("unknown flag: --dir=proj"));
+    }
+
+    #[test]
     fn missing_template() {
         assert!(usage_message(&["add"]).contains("missing template"));
     }

@@ -85,3 +85,190 @@ fn write_new(target: &Path, file: &TemplateFile) -> Outcome {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A unique directory under the system temp dir, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("maestro-test-{}-{unique}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FILES: &[TemplateFile] = &[
+        TemplateFile {
+            path: "CLAUDE.md",
+            contents: "claude\n",
+        },
+        TemplateFile {
+            path: "docs/agent-teams/README.md",
+            contents: "docs\n",
+        },
+    ];
+
+    fn outcomes(results: &[FileResult]) -> Vec<&'static str> {
+        results
+            .iter()
+            .map(|r| match r.outcome {
+                Outcome::Added => "added",
+                Outcome::Skipped => "skipped",
+                Outcome::Failed(_) => "failed",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fresh_target_adds_every_file_with_its_contents() {
+        let dir = TempDir::new();
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["added", "added"]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            "claude\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("docs/agent-teams/README.md")).unwrap(),
+            "docs\n"
+        );
+    }
+
+    #[test]
+    fn results_follow_template_order_and_count() {
+        let dir = TempDir::new();
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        let paths: Vec<&str> = results.iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["CLAUDE.md", "docs/agent-teams/README.md"]);
+    }
+
+    #[test]
+    fn empty_template_adds_nothing() {
+        let dir = TempDir::new();
+        assert!(install_files(dir.path(), &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn existing_file_is_skipped_and_left_unchanged() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("CLAUDE.md"), "mine").unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["skipped", "added"]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn running_twice_changes_nothing_the_second_time() {
+        let dir = TempDir::new();
+        install_files(dir.path(), FILES).unwrap();
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["skipped", "skipped"]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+            "claude\n"
+        );
+    }
+
+    #[test]
+    fn missing_target_is_an_error() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("nope");
+
+        let error = install_files(&missing, FILES).unwrap_err();
+
+        assert!(matches!(error, Error::TargetNotFound(_)));
+        assert!(!missing.exists(), "the target must not be created");
+    }
+
+    #[test]
+    fn target_that_is_a_file_is_an_error() {
+        let dir = TempDir::new();
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+
+        let error = install_files(&file, FILES).unwrap_err();
+
+        assert!(matches!(error, Error::TargetNotDirectory(_)));
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_the_others_continue() {
+        let dir = TempDir::new();
+        // A file named `docs` blocks creating `docs/agent-teams/`.
+        fs::write(dir.path().join("docs"), "in the way").unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["added", "failed"]);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("docs")).unwrap(),
+            "in the way"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directory_fails_without_panicking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        // Restore first so `TempDir` can clean up even if an assert fails.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as root ignores directory permissions, so only check the
+        // invariant that holds either way: one result per file.
+        assert_eq!(results.len(), FILES.len());
+        if !outcomes(&results).iter().all(|o| *o == "added") {
+            assert_eq!(outcomes(&results), ["failed", "failed"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_symlink_is_skipped_and_not_written_through() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        let victim = outside.path().join("victim");
+        symlink(&victim, dir.path().join("CLAUDE.md")).unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["skipped", "added"]);
+        assert!(
+            !victim.exists(),
+            "a dangling symlink must not be written through"
+        );
+    }
+}

@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 mod error;
 #[allow(dead_code)]
+mod install;
+#[allow(dead_code)]
 mod template;
 
 fn main() {

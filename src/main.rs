@@ -1,4 +1,6 @@
-// Not used by `main` until `install` is wired
+// Nothing calls these modules yet, so dead_code would warn on all of it.
+#[allow(dead_code)]
+mod error;
 #[allow(dead_code)]
 mod template;
 

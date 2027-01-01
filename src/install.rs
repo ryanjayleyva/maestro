@@ -6,7 +6,7 @@ use crate::error::Error;
 use crate::template::{self, TemplateFile};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -52,8 +52,36 @@ fn check_target(target: &Path) -> Result<(), Error> {
     }
 }
 
+/// `create_new` only guards the last path component, so a symlinked directory on
+/// the way (say `.claude`) would send the write outside the target.
+fn check_no_symlinked_dirs(target: &Path, file: &TemplateFile) -> io::Result<()> {
+    let Some(parent) = Path::new(file.path).parent() else {
+        return Ok(());
+    };
+    let mut relative = PathBuf::new();
+    for component in parent.components() {
+        relative.push(component);
+        match fs::symlink_metadata(target.join(&relative)) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "{} is a symlink",
+                    relative.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn write_new(target: &Path, file: &TemplateFile) -> Outcome {
     let destination = target.join(file.path);
+
+    if let Err(error) = check_no_symlinked_dirs(target, file) {
+        return Outcome::Failed(error);
+    }
 
     // An existing file implies its parent exists, so this never creates
     // directories for a file that will be skipped.
@@ -89,7 +117,6 @@ fn write_new(target: &Path, file: &TemplateFile) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A unique directory under the system temp dir, removed on drop.
@@ -270,5 +297,34 @@ mod tests {
             !victim.exists(),
             "a dangling symlink must not be written through"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directory_is_not_written_through() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        symlink(outside.path(), dir.path().join("docs")).unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["added", "failed"]);
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        let Outcome::Failed(error) = &results[1].outcome else {
+            panic!("expected a failure");
+        };
+        assert!(error.to_string().contains("docs is a symlink"), "{error}");
+    }
+
+    #[test]
+    fn existing_real_directories_are_reused() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("docs/agent-teams")).unwrap();
+
+        let results = install_files(dir.path(), FILES).unwrap();
+
+        assert_eq!(outcomes(&results), ["added", "added"]);
     }
 }

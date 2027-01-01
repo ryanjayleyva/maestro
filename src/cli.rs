@@ -1,6 +1,6 @@
 //! Turns raw command-line arguments into a typed `Command`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::path::PathBuf;
 
@@ -63,16 +63,20 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error
         )));
     };
     if let Some(extra) = positional.next() {
-        return Err(usage(format_args!(
-            "unexpected argument: {}",
-            extra.to_string_lossy()
-        )));
+        return Err(unexpected(&extra));
     }
 
     Ok(Command::Add {
         template,
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
     })
+}
+
+fn unexpected(arg: &OsStr) -> Error {
+    usage(format_args!(
+        "unexpected argument: {}",
+        arg.to_string_lossy()
+    ))
 }
 
 fn usage(message: impl Display) -> Error {

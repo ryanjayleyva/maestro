@@ -70,7 +70,13 @@ fn check_no_symlinked_dirs(target: &Path, file: &TemplateFile) -> io::Result<()>
             }
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+            // A file in the way shows up here as a bare "Not a directory".
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot inspect {}: {error}", relative.display()),
+                ));
+            }
         }
     }
     Ok(())
@@ -88,7 +94,10 @@ fn write_new(target: &Path, file: &TemplateFile) -> Outcome {
     if let Some(parent) = destination.parent()
         && let Err(error) = fs::create_dir_all(parent)
     {
-        return Outcome::Failed(error);
+        return Outcome::Failed(io::Error::new(
+            error.kind(),
+            format!("cannot create {}: {error}", parent.display()),
+        ));
     }
 
     // `create_new` checks and creates in one atomic step, and refuses to write
@@ -273,6 +282,12 @@ mod tests {
             fs::read_to_string(dir.path().join("docs")).unwrap(),
             "in the way"
         );
+        let Outcome::Failed(error) = &results[1].outcome else {
+            panic!("expected a failure");
+        };
+        let message = error.to_string();
+        assert!(message.contains("docs"), "{message}");
+        assert!(message.contains("Not a directory"), "{message}");
     }
 
     #[cfg(unix)]

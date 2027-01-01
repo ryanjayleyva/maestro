@@ -2,7 +2,7 @@
 
 ## Multi-agent orchestration (Claude Code agent teams + tmux)
 
-This project has Claude Code agent teams enabled (see `.claude/settings.json`).
+This project has Claude Code agent teams enabled (see `.claude/settings.local.json`).
 For work that parallelizes (independent modules, multi-angle research, review
 from several perspectives), propose an agent team before doing it serially.
 When spawning, ask for an agent team explicitly, otherwise Claude may use plain subagents.

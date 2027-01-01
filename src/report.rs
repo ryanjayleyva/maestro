@@ -261,6 +261,7 @@ mod tests {
             result(SETTINGS, Outcome::Skipped),
         ]);
         assert!(report.stdout.iter().any(|l| l.starts_with("## ")));
+        assert!(!report.stdout.iter().any(|l| l.starts_with("# ")));
         assert!(
             report
                 .stdout

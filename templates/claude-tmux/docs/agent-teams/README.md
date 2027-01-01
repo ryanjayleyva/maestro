@@ -3,7 +3,7 @@
 Source of truth: https://code.claude.com/docs/en/agent-teams
 
 ## Setup (already done by this template)
-- `.claude/settings.json` sets `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `teammateMode: "tmux"`.
+- `.claude/settings.local.json` sets `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1` and `teammateMode: "tmux"`.
 
 ## Prerequisites (per machine, not automated)
 1. Install tmux (`brew install tmux` on macOS).

@@ -1,0 +1,193 @@
+//! Turns raw command-line arguments into a typed `Command`.
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
+use crate::error::Error;
+
+const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>]";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Template {
+    ClaudeTmux,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Add { template: Template, dir: PathBuf },
+}
+
+/// `args` excludes the program name. `--dir` may appear anywhere.
+pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Error> {
+    let mut args = args.into_iter();
+    let mut positional = Vec::new();
+    let mut dir = None;
+
+    while let Some(arg) = args.next() {
+        if arg == "--dir" {
+            let value = args
+                .next()
+                .ok_or_else(|| usage("--dir needs a value".into()))?;
+            if dir.replace(PathBuf::from(value)).is_some() {
+                return Err(usage("--dir given more than once".into()));
+            }
+        } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
+            return Err(usage(format!("unknown flag: {}", show(&arg))));
+        } else {
+            positional.push(arg);
+        }
+    }
+
+    let mut positional = positional.into_iter();
+    let command = positional
+        .next()
+        .ok_or_else(|| usage("missing command".into()))?;
+    if command != "add" {
+        return Err(usage(format!("unknown command: {}", show(&command))));
+    }
+    let name = positional
+        .next()
+        .ok_or_else(|| usage("missing template name".into()))?;
+    let template = if name == "claude-tmux" {
+        Template::ClaudeTmux
+    } else {
+        return Err(usage(format!("unknown template: {}", show(&name))));
+    };
+    if let Some(extra) = positional.next() {
+        return Err(usage(format!("unexpected argument: {}", show(&extra))));
+    }
+
+    Ok(Command::Add {
+        template,
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+    })
+}
+
+fn usage(message: String) -> Error {
+    Error::Usage(format!("{message}\n{USAGE}"))
+}
+
+fn show(arg: &OsStr) -> std::borrow::Cow<'_, str> {
+    arg.to_string_lossy()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Result<Command, Error> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    fn usage_message(args: &[&str]) -> String {
+        match run(args) {
+            Err(Error::Usage(message)) => message,
+            other => panic!("expected a usage error, got {other:?}"),
+        }
+    }
+
+    fn add(dir: &str) -> Command {
+        Command::Add {
+            template: Template::ClaudeTmux,
+            dir: PathBuf::from(dir),
+        }
+    }
+
+    #[test]
+    fn dir_defaults_to_current_directory() {
+        assert_eq!(run(&["add", "claude-tmux"]).unwrap(), add("."));
+    }
+
+    #[test]
+    fn dir_after_template() {
+        let parsed = run(&["add", "claude-tmux", "--dir", "proj"]).unwrap();
+        assert_eq!(parsed, add("proj"));
+    }
+
+    #[test]
+    fn dir_before_template() {
+        let parsed = run(&["add", "--dir", "proj", "claude-tmux"]).unwrap();
+        assert_eq!(parsed, add("proj"));
+    }
+
+    #[test]
+    fn empty_args() {
+        assert!(usage_message(&[]).contains("missing command"));
+    }
+
+    #[test]
+    fn unknown_command() {
+        assert!(usage_message(&["remove", "claude-tmux"]).contains("unknown command: remove"));
+    }
+
+    #[test]
+    fn missing_template() {
+        assert!(usage_message(&["add"]).contains("missing template"));
+    }
+
+    #[test]
+    fn unknown_template() {
+        assert!(usage_message(&["add", "nope"]).contains("unknown template: nope"));
+    }
+
+    #[test]
+    fn missing_dir_value() {
+        assert!(usage_message(&["add", "claude-tmux", "--dir"]).contains("--dir needs a value"));
+    }
+
+    #[test]
+    fn repeated_dir() {
+        let message = usage_message(&["add", "claude-tmux", "--dir", "a", "--dir", "b"]);
+        assert!(message.contains("more than once"));
+    }
+
+    #[test]
+    fn unknown_flag() {
+        assert!(
+            usage_message(&["add", "claude-tmux", "--force"]).contains("unknown flag: --force")
+        );
+    }
+
+    #[test]
+    fn extra_positional() {
+        let message = usage_message(&["add", "claude-tmux", "extra"]);
+        assert!(message.contains("unexpected argument: extra"));
+    }
+
+    #[test]
+    fn dir_value_may_start_with_a_dash() {
+        let parsed = run(&["add", "claude-tmux", "--dir", "-odd"]).unwrap();
+        assert_eq!(parsed, add("-odd"));
+    }
+
+    #[test]
+    fn errors_include_usage_hint() {
+        assert!(usage_message(&[]).contains(USAGE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_dir_is_preserved() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let raw = OsString::from_vec(vec![b'd', 0xff, b'r']);
+        let args = [
+            OsString::from("add"),
+            OsString::from("claude-tmux"),
+            OsString::from("--dir"),
+            raw.clone(),
+        ];
+        match parse(args).unwrap() {
+            Command::Add { dir, .. } => assert_eq!(dir.as_os_str().as_bytes(), raw.as_bytes()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_unknown_command_is_reported() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let result = parse([OsString::from_vec(vec![0xff])]);
+        assert!(matches!(result, Err(Error::Usage(m)) if m.contains("unknown command")));
+    }
+}

@@ -1,4 +1,5 @@
 mod cli;
+mod doctor;
 mod error;
 mod install;
 mod report;
@@ -9,6 +10,7 @@ use error::Error;
 use install::Outcome;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -22,9 +24,15 @@ fn main() -> ExitCode {
 }
 
 fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
-    let Command::Add { template, dir } = cli::parse(args)?;
+    match cli::parse(args)? {
+        Command::Add { template, dir } => add(&template, &dir),
+        Command::Doctor => Ok(doctor()),
+    }
+}
+
+fn add(template: &Template, dir: &Path) -> Result<ExitCode, Error> {
     let results = match template {
-        Template::ClaudeTmux => install::install(&dir)?,
+        Template::ClaudeTmux => install::install(dir)?,
     };
 
     let report = report::render(&results);
@@ -35,11 +43,22 @@ fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
         || results
             .iter()
             .any(|result| matches!(result.outcome, Outcome::Failed(_)));
-    Ok(if failed {
+    Ok(exit_code(failed))
+}
+
+fn doctor() -> ExitCode {
+    let findings = doctor::check();
+    // The report goes to stdout even when unhealthy: it is doctor's normal output.
+    let output_failed = emit(&mut io::stdout().lock(), &doctor::render(&findings));
+    exit_code(output_failed || !findings.is_healthy())
+}
+
+fn exit_code(failed: bool) -> ExitCode {
+    if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    })
+    }
 }
 
 /// `println!` panics on a closed pipe (`maestro add ... | head -0`); the files are

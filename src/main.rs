@@ -1,15 +1,42 @@
-// Nothing calls these modules yet, so dead_code would warn on all of it.
-#[allow(dead_code)]
 mod cli;
-#[allow(dead_code)]
 mod error;
-#[allow(dead_code)]
 mod install;
-#[allow(dead_code)]
 mod report;
-#[allow(dead_code)]
 mod template;
 
-fn main() {
-    println!("Hello, world!");
+use cli::Command;
+use error::Error;
+use install::Outcome;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match run(std::env::args_os().skip(1)) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("maestro: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<ExitCode, Error> {
+    let Command::Add { dir, .. } = cli::parse(args)?;
+    let results = install::install(&dir)?;
+
+    let report = report::render(&results);
+    for line in &report.stdout {
+        println!("{line}");
+    }
+    for line in &report.stderr {
+        eprintln!("{line}");
+    }
+
+    let failed = results
+        .iter()
+        .any(|result| matches!(result.outcome, Outcome::Failed(_)));
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }

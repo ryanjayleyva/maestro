@@ -70,7 +70,7 @@ fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<&'a str> {
             Some(start) => contents[start + 1..].trim_end(),
             None => contents.trim_end(),
         }),
-        SETTINGS => Some(contents.trim_end()),
+        SETTINGS => Some(contents),
         _ => None,
     }
 }

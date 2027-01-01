@@ -28,12 +28,13 @@ fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
     };
 
     let report = report::render(&results);
-    emit(&mut io::stdout().lock(), &report.stdout);
-    emit(&mut io::stderr().lock(), &report.stderr);
+    let mut output_failed = emit(&mut io::stdout().lock(), &report.stdout);
+    output_failed |= emit(&mut io::stderr().lock(), &report.stderr);
 
-    let failed = results
-        .iter()
-        .any(|result| matches!(result.outcome, Outcome::Failed(_)));
+    let failed = output_failed
+        || results
+            .iter()
+            .any(|result| matches!(result.outcome, Outcome::Failed(_)));
     Ok(if failed {
         ExitCode::FAILURE
     } else {
@@ -43,12 +44,51 @@ fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
 
 /// `println!` panics on a closed pipe (`maestro add ... | head -0`); the files are
 /// already written by now, so a closed pipe is a quiet stop, not a failure.
-fn emit(out: &mut impl Write, lines: &[String]) {
+/// Returns whether a real write error happened.
+fn emit(out: &mut impl Write, lines: &[String]) -> bool {
     let written = lines.iter().try_for_each(|line| writeln!(out, "{line}"));
-    if let Err(error) = written
-        && error.kind() != ErrorKind::BrokenPipe
-    {
-        // Best effort: the stream that failed may be the one we report on.
-        let _ = writeln!(io::stderr(), "maestro: cannot write output: {error}");
+    match written {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => {
+            // Best effort: the stream that failed may be the one we report on.
+            let _ = writeln!(io::stderr(), "maestro: cannot write output: {error}");
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailWith(ErrorKind);
+
+    impl Write for FailWith {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn lines() -> Vec<String> {
+        vec!["added: CLAUDE.md".to_owned()]
+    }
+
+    #[test]
+    fn closed_pipe_is_not_a_failure() {
+        assert!(!emit(&mut FailWith(ErrorKind::BrokenPipe), &lines()));
+    }
+
+    #[test]
+    fn other_write_errors_are_a_failure() {
+        assert!(emit(&mut FailWith(ErrorKind::StorageFull), &lines()));
+    }
+
+    #[test]
+    fn successful_write_is_not_a_failure() {
+        assert!(!emit(&mut Vec::new(), &lines()));
     }
 }

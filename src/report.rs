@@ -41,7 +41,7 @@ fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
         {
             report.stdout.push(String::new());
             report.stdout.push(format!(
-                "{} already exists and was left unchanged. {}",
+                "{} exists and was left unchanged. {}",
                 result.path,
                 lead_in(result.path)
             ));
@@ -55,9 +55,9 @@ fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
 /// Settings is a whole JSON object, so pasting it would break the user's file.
 fn lead_in(path: &str) -> &'static str {
     if path == SETTINGS {
-        "Merge these keys into it:"
+        "If it lacks these keys, merge:"
     } else {
-        "Add this to it:"
+        "If it lacks this, add:"
     }
 }
 
@@ -152,7 +152,7 @@ mod tests {
             [
                 "skipped (exists): CLAUDE.md",
                 "",
-                "CLAUDE.md already exists and was left unchanged. Add this to it:",
+                "CLAUDE.md exists and was left unchanged. If it lacks this, add:",
                 "",
                 "## Section",
                 "body",
@@ -168,7 +168,7 @@ mod tests {
             [
                 "skipped (exists): .claude/settings.local.json",
                 "",
-                ".claude/settings.local.json already exists and was left unchanged. Merge these keys into it:",
+                ".claude/settings.local.json exists and was left unchanged. If it lacks these keys, merge:",
                 "",
                 "{",
                 "  \"a\": 1",
@@ -197,7 +197,7 @@ mod tests {
             report
                 .stdout
                 .iter()
-                .any(|l| l.contains("settings.local.json already"))
+                .any(|l| l.contains("settings.local.json exists"))
         );
         assert!(!report.stdout.iter().any(|l| l.contains("## Section")));
     }

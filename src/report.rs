@@ -37,13 +37,12 @@ fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
     }
     for result in results {
         if matches!(result.outcome, Outcome::Skipped)
-            && let Some(snippet) = snippet(result.path, files)
+            && let Some((lead_in, snippet)) = snippet(result.path, files)
         {
             report.stdout.push(String::new());
             report.stdout.push(format!(
-                "{} exists and was left unchanged. {}",
-                result.path,
-                lead_in(result.path)
+                "{} exists and was left unchanged. {lead_in}",
+                result.path
             ));
             report.stdout.push(String::new());
             report.stdout.extend(snippet.lines().map(str::to_owned));
@@ -52,25 +51,20 @@ fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
     report
 }
 
-/// Settings is a whole JSON object, so pasting it would break the user's file.
-fn lead_in(path: &str) -> &'static str {
-    if path == SETTINGS {
-        "If it lacks these keys, merge:"
-    } else {
-        "If it lacks this, add:"
-    }
-}
-
-/// Taken from the template's own file so the text is not duplicated here.
-fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<&'a str> {
+/// Lead-in and body, taken from the template's own file so the text is not duplicated here.
+fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<(&'static str, &'a str)> {
     let contents = files.iter().find(|f| f.path == path)?.contents;
     match path {
         // Drop the top-level title: the user's file already has its own.
-        CLAUDE_MD => Some(match contents.find("\n## ") {
-            Some(start) => contents[start + 1..].trim_end(),
-            None => contents.trim_end(),
-        }),
-        SETTINGS => Some(contents),
+        CLAUDE_MD => Some((
+            "If it lacks this, add:",
+            match contents.find("\n## ") {
+                Some(start) => contents[start + 1..].trim_end(),
+                None => contents.trim_end(),
+            },
+        )),
+        // A whole JSON object, so pasting it would break the user's file.
+        SETTINGS => Some(("If it lacks these keys, merge:", contents)),
         _ => None,
     }
 }

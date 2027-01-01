@@ -45,7 +45,7 @@ Ask for "an agent team" explicitly. Otherwise Claude may use plain subagents.
 
 ## Status
 
-The templates exist. The Rust commands (`add`, `doctor`) are not built yet.
+The templates exist and the `add` command is built. `doctor` is not built yet.
 
 ## License
 

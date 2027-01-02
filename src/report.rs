@@ -57,7 +57,7 @@ fn verb(outcome: &Outcome) -> &'static str {
 }
 
 /// Control characters (say ESC in a directory name) must not reach a terminal.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()

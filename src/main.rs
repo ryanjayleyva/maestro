@@ -126,19 +126,29 @@ fn exit_code(failed: bool) -> ExitCode {
 /// Plain: exactly `maestro: <message>`. Rich: a glyph and, where a next step is
 /// known, a hint line. Errors are red and hints dim when color is on. The
 /// message is split into physical lines so a multi-line usage error resets its
-/// color on each line.
+/// color on each line; control characters in user-supplied text become `?` so
+/// they cannot smuggle in their own escape sequences.
 fn error_lines(error: &Error, style: &Style) -> Vec<String> {
     let message = error.to_string();
     let mut parts = message.lines();
     let head = parts.next().unwrap_or("");
     if !style.rich {
-        return vec![format!("maestro: {error}")];
+        let mut lines = vec![format!("maestro: {}", report::clean(head))];
+        lines.extend(parts.map(report::clean));
+        return lines;
     }
     let glyph = style.glyph(Glyph::Failed);
-    let mut lines = vec![style.paint(Paint::Error, &format!("{glyph} maestro: {head}"))];
-    lines.extend(parts.map(|part| style.paint(Paint::Error, part)));
+    let mut lines = vec![style.paint(
+        Paint::Error,
+        &format!("{glyph} maestro: {}", report::clean(head)),
+    )];
+    lines.extend(parts.map(|part| style.paint(Paint::Error, &report::clean(part))));
     if let Some(hint) = hint(error) {
-        let hint = format!("{} hint: {hint}", style.glyph(Glyph::Next));
+        let hint = format!(
+            "{} hint: {}",
+            style.glyph(Glyph::Next),
+            report::clean(&hint)
+        );
         lines.push(style.paint(Paint::Hint, &hint));
     }
     lines
@@ -245,6 +255,34 @@ mod tests {
         assert_eq!(lines[1], style.paint(Paint::Error, "usage: maestro doctor"));
         assert_eq!(lines[2], style.paint(Paint::Error, "  run it"));
         assert!(lines.iter().all(|line| !line.contains('\n')));
+    }
+
+    #[test]
+    fn control_characters_in_error_text_are_replaced() {
+        let style = Style {
+            rich: true,
+            color: true,
+        };
+        let error = Error::TargetNotFound(PathBuf::from("a\x1b[31mb"));
+        let lines = error_lines(&error, &style);
+        assert_eq!(
+            lines[0],
+            style.paint(
+                Paint::Error,
+                "x maestro: target directory not found: a?[31mb"
+            )
+        );
+        // Only the palette's own start and reset remain.
+        assert_eq!(lines[0].matches('\x1b').count(), 2);
+    }
+
+    #[test]
+    fn plain_errors_replace_control_characters() {
+        let error = Error::TargetNotFound(PathBuf::from("a\x1b[31mb"));
+        assert_eq!(
+            error_lines(&error, &Style::plain()),
+            ["maestro: target directory not found: a?[31mb"]
+        );
     }
 
     #[test]

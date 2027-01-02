@@ -2,69 +2,11 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-const SETTINGS: &str = ".claude/settings.local.json";
-
-const FILES: [&str; 3] = ["CLAUDE.md", SETTINGS, "docs/agent-teams/README.md"];
-
-/// A unique empty directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        // Tests in one binary run in parallel, so the pid alone is not unique.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "maestro-cli-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn join(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    /// Writes `bytes` at `rel`, creating parent directories.
-    fn seed(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A claude-tmux template file, read from the source tree.
-fn template_file(relative: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("templates/claude-tmux")
-        .join(relative);
-    fs::read_to_string(path).unwrap()
-}
-
-/// The exact heading line, read from the template so the tests never copy it.
-fn heading() -> String {
-    template_file("CLAUDE.md")
-        .lines()
-        .find(|line| line.starts_with("## "))
-        .unwrap()
-        .to_owned()
-}
+mod common;
+use common::{FILES, SETTINGS, TempDir, heading, template_file};
 
 fn maestro(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_maestro"))

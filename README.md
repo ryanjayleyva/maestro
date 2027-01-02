@@ -14,8 +14,8 @@ your-project/
 ```
 
 - No `claude-tmux/` folder is created.
-- Existing files are never overwritten. They are skipped and maestro prints what
-  to add by hand.
+- Existing files are never overwritten. They are skipped and maestro tells you
+  what to add by hand. `maestro print` outputs that text for you.
 - `settings.local.json` is per developer and usually gitignored. Agent teams are
   on only where you ran maestro.
 - `maestro doctor` checks that `tmux` is installed and whether you are inside a
@@ -63,7 +63,8 @@ added: docs/agent-teams/README.md
 
 - Running it again is safe. Files that already exist print
   `skipped (exists): <path>` and are left unchanged. For `CLAUDE.md` and
-  `settings.local.json`, maestro also prints what to add by hand.
+  `settings.local.json`, maestro also tells you what to add by hand (see
+  [Print the manual steps](#print-the-manual-steps)).
 - To install somewhere else, pass `--dir`. The directory must already exist.
 
   ```
@@ -71,6 +72,25 @@ added: docs/agent-teams/README.md
   ```
 
 - maestro exits non-zero if any file fails to write.
+
+#### Print the manual steps
+
+When `CLAUDE.md` or `settings.local.json` already exists, maestro leaves it
+alone. `maestro print` writes the text you need to stdout, with no banner,
+glyphs, or color, so it is safe to redirect:
+
+```
+maestro print claude-md >> CLAUDE.md
+maestro print settings
+```
+
+- `print claude-md` starts with a blank line, then the `## Multi-agent ...`
+  section, so appending with `>>` keeps your existing last line intact.
+- `print settings` prints the template JSON. Merge its keys into your existing
+  `.claude/settings.local.json` by hand (don't append it with `>>`; that would
+  make invalid JSON).
+- `print` takes no `--dir`. An unknown or missing target is a usage error
+  (exit 1).
 
 ### 3. Start Claude Code
 
@@ -85,9 +105,40 @@ Ask for "an agent team" explicitly. Otherwise Claude may use plain subagents.
 > Agent teams are experimental and use more tokens than one session.
 > docs: https://code.claude.com/docs/en/agent-teams
 
+## Output and colors
+
+On a terminal, `add` and `doctor` print a richer layout: an ASCII `maestro`
+banner, a glyph on each line (`+` done, `-` skipped, `x` failed, `!` warning,
+`>` next), a summary, and a "Next steps" list. Only the banner is colored.
+Piped or redirected output is plain and has no color, exactly as before.
+
+| Flag / variable | Effect |
+|---|---|
+| `--color auto` | Default. Rich layout only when stdout is a terminal. |
+| `--color always` | Rich layout and a colored banner, even when piped. Overrides `NO_COLOR` and `TERM=dumb`. |
+| `--color never` | Plain output, always. |
+| `NO_COLOR` (non-empty) | With `auto`, no ANSI color. The rich layout stays on a terminal. |
+| `TERM=dumb` | With `auto`, no ANSI color, same as `NO_COLOR`. |
+
+`--color` works on `add` and `doctor`, in any position, once. `print` accepts it
+and ignores it.
+
+### Scripting
+
+These lines are stable and safe to match on:
+
+- stdout: `added: <path>`, `skipped (exists): <path>`
+- stderr: `failed: <path>: <error>`, `maestro: <message>`
+- `doctor`: the `tmux:`, `session:`, and `hint:` prefixes
+- exit code: 0 when nothing failed (even if manual steps remain), 1 on any
+  failure or usage error
+
+Rich output adds lines around these (banner, glyphs, summary, Next steps). Never
+parse it: use piped output or `--color never`.
+
 ## Status
 
-The templates and the `add` and `doctor` commands are built.
+The templates and the `add`, `doctor`, and `print` commands are built.
 
 ## License
 

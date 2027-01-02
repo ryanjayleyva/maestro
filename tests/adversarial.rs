@@ -1,10 +1,11 @@
 //! Adversarial tests for `maestro add claude-tmux [--merge]`.
 //!
 //! These run the real binary against hostile project directories (symlinks,
-//! FIFOs, huge files, hard links, read-only files, hostile JSON, odd Markdown)
-//! and check the safety promises: existing bytes are never lost, nothing is
-//! written through a symlink, no temp files are left behind, a second run
-//! changes nothing, and file contents never reach stdout or stderr.
+//! FIFOs, huge files, hard links, read-only files, odd Markdown) and check the
+//! safety promises: existing bytes are never lost, an existing settings file is
+//! never touched, nothing is written through a symlink, no temp files are left
+//! behind, a second run changes nothing, and file contents never reach stdout
+//! or stderr.
 //!
 //! Every test works in its own temp directory, removed on drop. Anything that
 //! could hang runs under a watchdog.
@@ -283,295 +284,7 @@ fn is_merged_or_appended_line(run: &Run) -> bool {
     run.has_line("merged:") || run.has_line("appended:")
 }
 
-// ------------------------------------------------- settings: refusal table
-
-/// Each of these must be left byte-for-byte alone: manual steps, exit 0.
-fn unsafe_settings() -> Vec<(&'static str, Vec<u8>)> {
-    let deep = format!("{{\"a\":{}{}}}", "[".repeat(5000), "]".repeat(5000));
-    let mut bom = vec![0xEF, 0xBB, 0xBF];
-    bom.extend_from_slice(b"{\"k\":1}");
-    let mut invalid_utf8 = format!("{{\"k\":\"{SENTINEL}\"}}").into_bytes();
-    invalid_utf8.extend_from_slice(&[0xFF, 0xFE]);
-    vec![
-        (
-            "duplicate keys",
-            format!("{{\"a\":\"{SENTINEL}\",\"a\":2}}").into_bytes(),
-        ),
-        ("escaped duplicate keys", br#"{"a":1,"\u0061":2}"#.to_vec()),
-        (
-            "surrogate vs literal duplicate",
-            "{\"\u{1F600}\":1,\"\\ud83d\\ude00\":2}".as_bytes().to_vec(),
-        ),
-        (
-            "duplicate in nested array object",
-            br#"{"l":[{"x":1,"x":2}]}"#.to_vec(),
-        ),
-        (
-            "duplicate env",
-            br#"{"env":{"A":"1"},"env":{"B":"2"}}"#.to_vec(),
-        ),
-        ("duplicate empty key", br#"{"":1,"":2}"#.to_vec()),
-        (
-            "teammateMode twice, last one is tmux",
-            br#"{"teammateMode":"x","teammateMode":"tmux"}"#.to_vec(),
-        ),
-        (
-            "line comment",
-            format!("// {SENTINEL}\n{{\"a\":1}}").into_bytes(),
-        ),
-        ("block comment", b"/* c */ {\"a\":1}".to_vec()),
-        ("trailing comma", b"{\"a\":1,}".to_vec()),
-        ("utf8 BOM", bom),
-        ("array root", format!("[\"{SENTINEL}\"]").into_bytes()),
-        ("null root", b"null".to_vec()),
-        ("string root", format!("\"{SENTINEL}\"").into_bytes()),
-        ("number root", b"42".to_vec()),
-        ("invalid utf-8", invalid_utf8),
-        ("huge exponent", b"{\"n\":1e400}".to_vec()),
-        (
-            "integer beyond u64",
-            b"{\"n\":123456789012345678901234567890,\"keep\":1}".to_vec(),
-        ),
-        ("exponent renormalises", b"{\"f\":1E2}".to_vec()),
-        ("trailing zero renormalises", b"{\"f\":0.10}".to_vec()),
-        ("negative zero", b"{\"f\":-0}".to_vec()),
-        ("plus exponent", b"{\"f\":1E+2}".to_vec()),
-        ("deep nesting", deep.into_bytes()),
-        ("garbage", format!("not json {SENTINEL}").into_bytes()),
-        ("truncated", format!("{{\"a\":\"{SENTINEL}").into_bytes()),
-        ("NUL byte", b"{\"a\":1}\0".to_vec()),
-    ]
-}
-
-#[test]
-fn unsafe_settings_are_never_rewritten() {
-    for (name, bytes) in unsafe_settings() {
-        let dir = TempDir::new();
-        let path = dir.seed(SETTINGS, &bytes);
-        age(&path);
-        let before = stamp(&path);
-
-        let result = add(dir.path(), true);
-
-        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}: bytes changed");
-        assert_eq!(stamp(&path), before, "{name}: file was touched");
-        assert_eq!(result.code, Some(0), "{name}: {}", result.both());
-        assert!(
-            !result.has_line("merged:"),
-            "{name}: claimed a merge\n{}",
-            result.out()
-        );
-        assert_no_leak(&result, &[SENTINEL]);
-        assert_no_temp_leftovers(&dir);
-    }
-}
-
-#[test]
-fn unsafe_settings_without_merge_are_never_touched_either() {
-    for (name, bytes) in unsafe_settings() {
-        let dir = TempDir::new();
-        let path = dir.seed(SETTINGS, &bytes);
-        age(&path);
-        let before = stamp(&path);
-        let result = add(dir.path(), false);
-        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
-        assert_eq!(stamp(&path), before, "{name}: touched by detection");
-        assert_eq!(result.code, Some(0), "{name}");
-        assert_no_leak(&result, &[SENTINEL]);
-    }
-}
-
-// ------------------------------------------------------ settings: merging
-
-fn parse(path: &Path) -> serde_json::Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).expect("file must stay valid JSON")
-}
-
-#[test]
-fn merge_keeps_order_values_and_is_idempotent() {
-    let dir = TempDir::new();
-    let original = br#"{"zeta":1,"alpha":{"k":"v"},"env":{"B":"2","A":"1"},"tail":[1,2,3]}"#;
-    let path = dir.seed(SETTINGS, original);
-    age(&path);
-
-    let first = add(dir.path(), true);
-    assert_eq!(first.code, Some(0), "{}", first.both());
-    assert!(first.has_line("merged:"), "{}", first.out());
-
-    let merged = fs::read_to_string(&path).unwrap();
-    let order: Vec<usize> = [
-        "\"zeta\"",
-        "\"alpha\"",
-        "\"env\"",
-        "\"tail\"",
-        "\"teammateMode\"",
-    ]
-    .iter()
-    .map(|key| merged.find(key).unwrap_or_else(|| panic!("{key} lost")))
-    .collect();
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "key order: {merged}");
-    assert!(merged.ends_with('\n'));
-    let value = parse(&path);
-    assert_eq!(value["teammateMode"], "tmux");
-    assert_eq!(value["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "1");
-    assert_eq!(value["env"]["B"], "2");
-    assert_eq!(value["env"]["A"], "1");
-    assert_eq!(value["alpha"]["k"], "v");
-    assert_eq!(value["tail"], serde_json::json!([1, 2, 3]));
-    // env keeps its own order and gains the flag last.
-    let (b, a, flag) = (
-        merged.find("\"B\"").unwrap(),
-        merged.find("\"A\"").unwrap(),
-        merged.find("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS").unwrap(),
-    );
-    assert!(b < a && a < flag, "env order: {merged}");
-    assert_no_temp_leftovers(&dir);
-
-    // Second run: no write at all, not even of identical bytes.
-    age(&path);
-    let bytes = fs::read(&path).unwrap();
-    let before = stamp(&path);
-    let second = add(dir.path(), true);
-    assert_eq!(second.code, Some(0), "{}", second.both());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert_eq!(stamp(&path), before, "second run rewrote the file");
-    assert!(!is_merged_or_appended_line(&second), "{}", second.out());
-}
-
-#[test]
-fn merge_preserves_unicode_and_escaped_string_values() {
-    let dir = TempDir::new();
-    let path = dir.seed(
-        SETTINGS,
-        "{\"名前\":\"\\u00e9\\/\\ud83d\\ude00 \\n \\\"q\\\" \\\\\",\"k\\u00e9y\":true}".as_bytes(),
-    );
-    let result = add(dir.path(), true);
-    assert_eq!(result.code, Some(0), "{}", result.both());
-    let value = parse(&path);
-    assert_eq!(value["名前"], "é/😀 \n \"q\" \\");
-    assert_eq!(value["kéy"], true);
-    assert_eq!(value["teammateMode"], "tmux");
-}
-
-#[test]
-fn merge_keeps_integers_that_fit_u64_exactly() {
-    let dir = TempDir::new();
-    let path = dir.seed(
-        SETTINGS,
-        br#"{"big":12345678901234567890,"neg":-9223372036854775808,"f":1.5}"#,
-    );
-    let result = add(dir.path(), true);
-    assert_eq!(result.code, Some(0), "{}", result.both());
-    let text = fs::read_to_string(&path).unwrap();
-    for lexeme in ["12345678901234567890", "-9223372036854775808", "1.5"] {
-        assert!(text.contains(lexeme), "{lexeme} lost in:\n{text}");
-    }
-}
-
-#[test]
-fn merge_whitespace_only_settings_gets_the_template() {
-    for bytes in [&b""[..], b"  \n\t\r\n"] {
-        let dir = TempDir::new();
-        let path = dir.seed(SETTINGS, bytes);
-        let result = add(dir.path(), true);
-        assert_eq!(result.code, Some(0), "{}", result.both());
-        let value = parse(&path);
-        assert_eq!(value["teammateMode"], "tmux");
-        assert_no_temp_leftovers(&dir);
-    }
-}
-
-#[test]
-fn conflicts_leave_the_file_alone_and_never_print_values() {
-    let cases: Vec<(&str, String)> = vec![
-        (
-            "teammateMode differs",
-            format!("{{\"teammateMode\":\"{SENTINEL}\"}}"),
-        ),
-        (
-            "teammateMode not a string",
-            format!("{{\"teammateMode\":[\"{SENTINEL}\"]}}"),
-        ),
-        (
-            "flag is zero",
-            format!(
-                "{{\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":\"0\",\"KEY\":\"{SENTINEL}\"}}}}"
-            ),
-        ),
-        (
-            "flag is a number",
-            format!(
-                "{{\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":1,\"KEY\":\"{SENTINEL}\"}}}}"
-            ),
-        ),
-        (
-            "flag is a bool",
-            format!(
-                "{{\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":true,\"KEY\":\"{SENTINEL}\"}}}}"
-            ),
-        ),
-        ("env is a string", format!("{{\"env\":\"{SENTINEL}\"}}")),
-        (
-            "env is null",
-            "{\"env\":null,\"k\":\"".to_string() + SENTINEL + "\"}",
-        ),
-        ("env is an array", format!("{{\"env\":[\"{SENTINEL}\"]}}")),
-    ];
-    for (name, json) in cases {
-        for merge in [false, true] {
-            let dir = TempDir::new();
-            let path = dir.seed(SETTINGS, json.as_bytes());
-            age(&path);
-            let before = stamp(&path);
-            let result = add(dir.path(), merge);
-            assert_eq!(fs::read(&path).unwrap(), json.as_bytes(), "{name}");
-            assert_eq!(stamp(&path), before, "{name}: touched");
-            assert_eq!(result.code, Some(0), "{name}: {}", result.both());
-            assert!(!result.has_line("merged:"), "{name}");
-            assert_no_leak(&result, &[SENTINEL]);
-            assert_no_temp_leftovers(&dir);
-        }
-    }
-}
-
-#[test]
-fn partially_configured_settings_get_only_the_missing_key() {
-    let dir = TempDir::new();
-    let path = dir.seed(SETTINGS, br#"{"teammateMode":"tmux","keep":"me"}"#);
-    let result = add(dir.path(), true);
-    assert_eq!(result.code, Some(0), "{}", result.both());
-    let value = parse(&path);
-    assert_eq!(value["keep"], "me");
-    assert_eq!(value["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "1");
-}
-
 // -------------------------------------------------- filesystem hazards
-
-#[test]
-fn merge_preserves_file_modes() {
-    for mode in [0o600, 0o640, 0o664, 0o644] {
-        let dir = TempDir::new();
-        let path = dir.seed(SETTINGS, br#"{"keep":1}"#);
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-        let claude = dir.seed(CLAUDE_MD, b"# mine\n");
-        fs::set_permissions(&claude, fs::Permissions::from_mode(mode)).unwrap();
-
-        let result = add(dir.path(), true);
-        assert_eq!(result.code, Some(0), "{}", result.both());
-        assert!(result.has_line("merged:"), "{}", result.out());
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
-            mode,
-            "settings mode"
-        );
-        assert_eq!(
-            fs::metadata(&claude).unwrap().permissions().mode() & 0o7777,
-            mode,
-            "CLAUDE.md mode"
-        );
-        assert_no_temp_leftovers(&dir);
-    }
-}
 
 #[test]
 fn read_only_files_are_left_alone() {
@@ -605,7 +318,7 @@ fn read_only_files_are_left_alone() {
 }
 
 #[test]
-fn read_only_claude_dir_fails_cleanly_without_leftovers() {
+fn read_only_claude_dir_with_existing_settings_is_skipped_cleanly() {
     if is_root() {
         return;
     }
@@ -615,7 +328,12 @@ fn read_only_claude_dir_fails_cleanly_without_leftovers() {
 
     let result = add(dir.path(), true);
 
-    assert_eq!(result.code, Some(1), "{}", result.both());
+    assert_eq!(result.code, Some(0), "{}", result.both());
+    assert!(
+        result.has_line("skipped (exists): .claude/settings"),
+        "{}",
+        result.out()
+    );
     assert_eq!(
         fs::read(&settings).unwrap(),
         format!("{{\"keep\":\"{SENTINEL}\"}}").as_bytes()
@@ -625,26 +343,141 @@ fn read_only_claude_dir_fails_cleanly_without_leftovers() {
     assert!(!result.has_line("merged:"), "{}", result.out());
 }
 
+/// plain, `--merge`, and the rich style each with and without `--merge`.
+fn add_in_every_mode(dir: &Path) -> Vec<Run> {
+    let d = dir.to_str().unwrap();
+    [
+        vec!["add", "claude-tmux", "--dir", d, "--color", "never"],
+        vec![
+            "add",
+            "claude-tmux",
+            "--dir",
+            d,
+            "--color",
+            "never",
+            "--merge",
+        ],
+        vec!["add", "claude-tmux", "--dir", d, "--color", "always"],
+        vec![
+            "add",
+            "claude-tmux",
+            "--dir",
+            d,
+            "--color",
+            "always",
+            "--merge",
+        ],
+    ]
+    .iter()
+    .map(|args| run(args))
+    .collect()
+}
+
 #[test]
-fn hard_linked_settings_are_refused_and_the_link_survives() {
+fn existing_settings_are_never_modified_in_any_mode() {
+    let mut invalid_utf8 = format!("{{\"k\":\"{SENTINEL}\"}}").into_bytes();
+    invalid_utf8.extend_from_slice(&[0xFF, 0xFE]);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("template keys", format!("{{\"teammateMode\":\"tmux\",\"env\":{{\"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\":\"1\",\"K\":\"{SENTINEL}\"}}}}").into_bytes()),
+        ("conflicting value", format!("{{\"teammateMode\":\"{SENTINEL}\"}}").into_bytes()),
+        ("comments and duplicates", format!("// {SENTINEL}\n{{\"a\":1,\"a\":2,}}").into_bytes()),
+        ("invalid utf-8", invalid_utf8),
+        ("nul", b"{\"a\":1}\0".to_vec()),
+    ];
+    for (name, bytes) in cases {
+        let dir = TempDir::new();
+        let path = dir.seed(SETTINGS, &bytes);
+        age(&path);
+        let before = stamp(&path);
+
+        for result in add_in_every_mode(dir.path()) {
+            assert_eq!(result.code, Some(0), "{name}: {}", result.both());
+            assert!(
+                result.out().contains("skipped (exists): .claude/settings"),
+                "{name}: {}",
+                result.out()
+            );
+            assert!(
+                !result.out().contains("merged:") && !result.out().contains("conflict:"),
+                "{name}"
+            );
+            assert_no_leak(&result, &[SENTINEL]);
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{name}: bytes changed");
+            assert_eq!(stamp(&path), before, "{name}: file was touched");
+        }
+        assert_no_temp_leftovers(&dir);
+    }
+}
+
+#[test]
+fn hard_linked_settings_keep_their_link_and_bytes() {
     let dir = TempDir::new();
     let original = br#"{"keep":1}"#;
     let path = dir.seed(SETTINGS, original);
     let other = dir.join("elsewhere.json");
     fs::hard_link(&path, &other).unwrap();
 
-    let result = add(dir.path(), true);
+    for result in add_in_every_mode(dir.path()) {
+        assert_eq!(result.code, Some(0), "{}", result.both());
+    }
 
-    assert_eq!(result.code, Some(0), "{}", result.both());
     assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(fs::read(&other).unwrap(), original);
     assert_eq!(fs::metadata(&path).unwrap().nlink(), 2, "link was broken");
-    assert_eq!(
-        fs::metadata(&path).unwrap().ino(),
-        fs::metadata(&other).unwrap().ino()
-    );
-    assert!(!result.has_line("merged:"), "{}", result.out());
-    assert_no_temp_leftovers(&dir);
+}
+
+#[test]
+fn merge_append_preserves_claude_md_mode_and_prefix() {
+    for mode in [0o600, 0o640, 0o664, 0o644] {
+        let dir = TempDir::new();
+        let original = b"# mine\nkeep\n";
+        let path = dir.seed(CLAUDE_MD, original);
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+        let result = add(dir.path(), true);
+
+        assert_eq!(result.code, Some(0), "{}", result.both());
+        assert!(result.has_line("appended:"), "{}", result.out());
+        assert!(fs::read(&path).unwrap().starts_with(original));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+        assert_no_temp_leftovers(&dir);
+    }
+}
+
+#[test]
+fn symlinked_and_dangling_settings_are_skipped_and_never_created_through() {
+    let outside = TempDir::new();
+    let live = outside.seed("live.json", format!("{{\"k\":\"{SENTINEL}\"}}").as_bytes());
+    let dangling = outside.join("new.json");
+    for (name, target) in [("live", &live), ("dangling", &dangling)] {
+        let dir = TempDir::new();
+        fs::create_dir(dir.join(".claude")).unwrap();
+        symlink(target, dir.join(SETTINGS)).unwrap();
+        let before = snapshot(outside.path());
+
+        for result in add_in_every_mode(dir.path()) {
+            assert_eq!(result.code, Some(0), "{name}: {}", result.both());
+            assert!(
+                result
+                    .out()
+                    .contains("skipped (exists): .claude/settings.local.json"),
+                "{name}: {}",
+                result.out()
+            );
+            assert_no_leak(&result, &[SENTINEL]);
+        }
+        assert_eq!(snapshot(outside.path()), before, "{name}");
+        assert!(
+            fs::symlink_metadata(dir.join(SETTINGS))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    assert!(!dangling.exists(), "created through a dangling symlink");
 }
 
 #[test]
@@ -1188,19 +1021,6 @@ fn hostile_directory_names_cannot_inject_commands_or_escapes() {
 // ------------------------------------------------------ other hazards
 
 #[test]
-fn stale_look_alike_temp_files_are_not_touched() {
-    let dir = TempDir::new();
-    dir.seed(SETTINGS, br#"{"keep":1}"#);
-    let stale = dir.seed(
-        ".claude/.settings.local.json.maestro-1-0",
-        b"stale, not ours",
-    );
-    let result = add(dir.path(), true);
-    assert_eq!(result.code, Some(0), "{}", result.both());
-    assert_eq!(fs::read(&stale).unwrap(), b"stale, not ours");
-}
-
-#[test]
 fn merge_on_a_fresh_directory_matches_a_plain_install() {
     let plain = TempDir::new();
     let merge = TempDir::new();
@@ -1213,57 +1033,6 @@ fn merge_on_a_fresh_directory_matches_a_plain_install() {
         b.out().replace(merge.path().to_str().unwrap(), "D")
     );
     assert_eq!(snapshot(plain.path()), snapshot(merge.path()));
-}
-
-/// Best-effort race: another writer replaces the settings file while maestro merges.
-/// The accepted window is tiny, so the only promise checked here is that the file is
-/// never corrupt, nothing hangs, and no temp file survives.
-#[test]
-fn concurrent_writer_never_leaves_a_corrupt_file_or_temp() {
-    let dir = TempDir::new();
-    let path = dir.seed(SETTINGS, br#"{"user":1}"#);
-    let stash = TempDir::new();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-    let writer = {
-        let stop = stop.clone();
-        let path = path.clone();
-        let stash = stash.path().to_path_buf();
-        std::thread::spawn(move || {
-            let mut n = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                let staged = stash.join("next.json");
-                let body = format!("{{\"user\":{},\"note\":\"concurrent\"}}", n % 7);
-                fs::write(&staged, body).unwrap();
-                // Atomic replace, like an editor that saves via rename.
-                let _ = fs::rename(&staged, &path);
-                n += 1;
-            }
-        })
-    };
-
-    for _ in 0..40 {
-        let result = add(dir.path(), true);
-        assert!(
-            matches!(result.code, Some(0) | Some(1)),
-            "{}",
-            result.both()
-        );
-        let bytes = fs::read(&path).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            panic!(
-                "corrupt settings file: {:?}",
-                String::from_utf8_lossy(&bytes)
-            )
-        });
-        assert!(
-            value.is_object() && value.get("user").is_some(),
-            "lost the user's key"
-        );
-    }
-    stop.store(true, Ordering::Relaxed);
-    writer.join().unwrap();
-    assert_no_temp_leftovers(&dir);
 }
 
 #[test]

@@ -20,7 +20,7 @@ Agent teams need two keys in `.claude/settings.local.json`. maestro adds that fi
 }
 ```
 
-- If the file or a key is absent, add it by hand (`env` is an object; keep your other keys). `maestro print settings` prints this snippet.
+- If the file or a key is absent, add it by hand (`env` is an object; keep your other keys). `maestro print claude-tmux .claude/settings.local.json` prints this snippet.
 - `teammateMode: "tmux"` is what opens each teammate in its own tmux pane. The prompt does not control that.
 
 ## Prerequisites (per machine, not automated)

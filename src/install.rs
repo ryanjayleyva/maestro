@@ -7,7 +7,7 @@
 
 use crate::detect::{self, Append};
 use crate::error::Error;
-use crate::template::{self, TemplateFile};
+use crate::template::{MergeDoc, Template, TemplateFile};
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -74,21 +74,14 @@ pub struct FileResult {
 }
 
 /// A file that cannot be written is reported as `Failed` and does not stop the others.
-pub fn install(target: &Path, merge: bool) -> Result<Vec<FileResult>, Error> {
-    install_files(target, template::FILES, merge)
-}
-
-fn install_files(
-    target: &Path,
-    files: &[TemplateFile],
-    merge: bool,
-) -> Result<Vec<FileResult>, Error> {
+pub fn install(template: &Template, target: &Path, merge: bool) -> Result<Vec<FileResult>, Error> {
     check_target(target)?;
-    Ok(files
+    Ok(template
+        .files()
         .iter()
         .map(|file| FileResult {
             path: file.path,
-            outcome: write_new(target, file, merge),
+            outcome: write_new(template, target, file, merge),
         })
         .collect())
 }
@@ -138,7 +131,7 @@ fn check_no_symlinked_dirs(target: &Path, file: &TemplateFile) -> io::Result<()>
     Ok(())
 }
 
-fn write_new(target: &Path, file: &TemplateFile, merge: bool) -> Outcome {
+fn write_new(template: &Template, target: &Path, file: &TemplateFile, merge: bool) -> Outcome {
     let destination = target.join(file.path);
 
     if let Err(error) = check_no_symlinked_dirs(target, file) {
@@ -165,7 +158,7 @@ fn write_new(target: &Path, file: &TemplateFile, merge: bool) -> Outcome {
     {
         Ok(created) => created,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return existing(&destination, file, merge);
+            return existing(template, &destination, file, merge);
         }
         Err(error) => return Outcome::Failed(error),
     };
@@ -181,16 +174,16 @@ fn write_new(target: &Path, file: &TemplateFile, merge: bool) -> Outcome {
     }
 }
 
-/// Only `CLAUDE.md` is ever opened. Every other existing file, settings
-/// included, is skipped without being read.
-fn existing(path: &Path, file: &TemplateFile, merge: bool) -> Outcome {
-    if file.path != template::CLAUDE_MD {
+/// Only the template's merge doc is ever opened. Every other existing file,
+/// settings included, is skipped without being read.
+fn existing(template: &Template, path: &Path, file: &TemplateFile, merge: bool) -> Outcome {
+    let Some(doc) = template.merge_doc().filter(|doc| doc.path == file.path) else {
         return Outcome::Skipped { configured: false };
-    }
+    };
     match (read_bounded(path), merge) {
-        (Ok(snapshot), true) => append_section(path, &snapshot),
+        (Ok(snapshot), true) => append_section(&doc, path, &snapshot),
         (Ok(snapshot), false) => Outcome::Skipped {
-            configured: detect::is_configured(&snapshot.text),
+            configured: detect::is_configured(&snapshot.text, &doc),
         },
         (Err(reason), true) => Outcome::Manual(reason),
         (Err(_), false) => Outcome::Skipped { configured: false },
@@ -281,8 +274,8 @@ fn read_bounded(path: &Path) -> Result<Snapshot, ManualReason> {
 
 /// Writes only the new bytes, through an append-mode handle, so existing bytes
 /// cannot be rewritten even by a bug here.
-fn append_section(path: &Path, snapshot: &Snapshot) -> Outcome {
-    let suffix = match detect::append_suffix(&snapshot.text) {
+fn append_section(doc: &MergeDoc, path: &Path, snapshot: &Snapshot) -> Outcome {
+    let suffix = match detect::append_suffix(&snapshot.text, doc) {
         Append::AlreadyPresent => return Outcome::Unchanged,
         Append::Unstable => return Outcome::Manual(ManualReason::Unstable),
         Append::Suffix(suffix) => suffix,
@@ -344,6 +337,7 @@ fn after_cleanup(write_error: io::Error, removed: io::Result<()>, path: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::CLAUDE_TMUX;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A unique directory under the system temp dir, removed on drop.
@@ -370,16 +364,25 @@ mod tests {
         }
     }
 
-    const FILES: &[TemplateFile] = &[
-        TemplateFile {
-            path: "CLAUDE.md",
-            contents: "claude\n",
-        },
-        TemplateFile {
-            path: "docs/agent-teams/README.md",
-            contents: "docs\n",
-        },
-    ];
+    const TEST: Template = Template::new(
+        "test",
+        &[
+            TemplateFile {
+                path: "CLAUDE.md",
+                contents: "claude\n",
+            },
+            TemplateFile {
+                path: "docs/agent-teams/README.md",
+                contents: "docs\n",
+            },
+        ],
+        None,
+        None,
+    );
+
+    fn doc() -> MergeDoc {
+        CLAUDE_TMUX.merge_doc().unwrap()
+    }
 
     fn outcomes(results: &[FileResult]) -> Vec<&'static str> {
         results
@@ -396,7 +399,7 @@ mod tests {
     #[test]
     fn fresh_target_adds_every_file_with_its_contents() {
         let dir = TempDir::new();
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["added", "added"]);
         assert_eq!(
@@ -412,16 +415,10 @@ mod tests {
     #[test]
     fn results_follow_template_order_and_count() {
         let dir = TempDir::new();
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         let paths: Vec<&str> = results.iter().map(|r| r.path).collect();
         assert_eq!(paths, ["CLAUDE.md", "docs/agent-teams/README.md"]);
-    }
-
-    #[test]
-    fn empty_template_adds_nothing() {
-        let dir = TempDir::new();
-        assert!(install_files(dir.path(), &[], false).unwrap().is_empty());
     }
 
     #[test]
@@ -429,7 +426,7 @@ mod tests {
         let dir = TempDir::new();
         fs::write(dir.path().join("CLAUDE.md"), "mine").unwrap();
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["skipped", "added"]);
         assert_eq!(
@@ -441,8 +438,8 @@ mod tests {
     #[test]
     fn running_twice_changes_nothing_the_second_time() {
         let dir = TempDir::new();
-        install_files(dir.path(), FILES, false).unwrap();
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        install(&TEST, dir.path(), false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["skipped", "skipped"]);
         assert_eq!(
@@ -456,7 +453,7 @@ mod tests {
         let dir = TempDir::new();
         let missing = dir.path().join("nope");
 
-        let error = install_files(&missing, FILES, false).unwrap_err();
+        let error = install(&TEST, &missing, false).unwrap_err();
 
         assert!(matches!(error, Error::TargetNotFound(_)));
         assert!(!missing.exists(), "the target must not be created");
@@ -468,7 +465,7 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, "x").unwrap();
 
-        let error = install_files(&file, FILES, false).unwrap_err();
+        let error = install(&TEST, &file, false).unwrap_err();
 
         assert!(matches!(error, Error::TargetNotDirectory(_)));
     }
@@ -479,7 +476,7 @@ mod tests {
         // A file named `docs` blocks creating `docs/agent-teams/`.
         fs::write(dir.path().join("docs"), "in the way").unwrap();
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["added", "failed"]);
         assert_eq!(
@@ -512,7 +509,7 @@ mod tests {
             return;
         }
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         // Restore first so `TempDir` can clean up even if an assert fails.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -529,7 +526,7 @@ mod tests {
         let victim = outside.path().join("victim");
         symlink(&victim, dir.path().join("CLAUDE.md")).unwrap();
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["skipped", "added"]);
         assert!(
@@ -547,7 +544,7 @@ mod tests {
         let outside = TempDir::new();
         symlink(outside.path(), dir.path().join("docs")).unwrap();
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["added", "failed"]);
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
@@ -584,14 +581,14 @@ mod tests {
         let dir = TempDir::new();
         fs::create_dir_all(dir.path().join("docs/agent-teams")).unwrap();
 
-        let results = install_files(dir.path(), FILES, false).unwrap();
+        let results = install(&TEST, dir.path(), false).unwrap();
 
         assert_eq!(outcomes(&results), ["added", "added"]);
     }
 
     // ---- existing files ----
 
-    const SETTINGS_PATH: &str = template::SETTINGS;
+    const SETTINGS_PATH: &str = ".claude/settings.local.json";
 
     fn outcome_of<'a>(results: &'a [FileResult], path: &str) -> &'a Outcome {
         &results.iter().find(|r| r.path == path).unwrap().outcome
@@ -609,16 +606,66 @@ mod tests {
 
     /// Length of the suffix appended to text with no final newline.
     fn suffix_len() -> usize {
-        match detect::append_suffix("a") {
+        match detect::append_suffix("a", &doc()) {
             Append::Suffix(suffix) => suffix.len(),
             other => panic!("expected a suffix, got {other:?}"),
         }
     }
 
     #[test]
+    fn merge_follows_the_templates_own_doc_path_not_a_fixed_name() {
+        const OTHER: Template = Template::new(
+            "other",
+            &[
+                TemplateFile {
+                    path: "AGENTS.md",
+                    contents: "# Title
+
+## Other section
+body
+",
+                },
+                TemplateFile {
+                    path: "CLAUDE.md",
+                    contents: "## Not special here
+",
+                },
+            ],
+            Some("AGENTS.md"),
+            Some("CLAUDE.md"),
+        );
+        let dir = TempDir::new();
+        fs::write(dir.path().join("AGENTS.md"), "# mine\n").unwrap();
+        fs::write(dir.path().join("CLAUDE.md"), "# mine too\n").unwrap();
+
+        let results = install(&OTHER, dir.path(), true).unwrap();
+
+        assert!(matches!(
+            outcome_of(&results, "AGENTS.md"),
+            Outcome::Appended
+        ));
+        assert_eq!(
+            read(&dir, "AGENTS.md"),
+            "# mine\n\n## Other section\nbody\n"
+        );
+        // Only the template's own doc is ever read or merged.
+        assert!(matches!(
+            outcome_of(&results, "CLAUDE.md"),
+            Outcome::Skipped { configured: false }
+        ));
+        assert_eq!(read(&dir, "CLAUDE.md"), "# mine too\n");
+
+        let again = install(&OTHER, dir.path(), true).unwrap();
+        assert!(matches!(
+            outcome_of(&again, "AGENTS.md"),
+            Outcome::Unchanged
+        ));
+    }
+
+    #[test]
     fn without_merge_claude_md_is_detected_and_never_modified() {
         let dir = claude_md_with("# mine\n");
-        let results = install(dir.path(), false).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), false).unwrap();
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
             Outcome::Skipped { configured: false }
@@ -626,8 +673,8 @@ mod tests {
         assert_eq!(read(&dir, "CLAUDE.md"), "# mine\n");
 
         let fresh = TempDir::new();
-        install(fresh.path(), false).unwrap();
-        let again = install(fresh.path(), false).unwrap();
+        install(&CLAUDE_TMUX, fresh.path(), false).unwrap();
+        let again = install(&CLAUDE_TMUX, fresh.path(), false).unwrap();
         assert!(matches!(
             outcome_of(&again, "CLAUDE.md"),
             Outcome::Skipped { configured: true }
@@ -641,7 +688,7 @@ mod tests {
         fs::write(dir.path().join(SETTINGS_PATH), "{\"a\": // not json\n").unwrap();
 
         for merge in [false, true] {
-            let results = install(dir.path(), merge).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), merge).unwrap();
             assert!(matches!(
                 outcome_of(&results, SETTINGS_PATH),
                 Outcome::Skipped { configured: false }
@@ -662,7 +709,7 @@ mod tests {
         ] {
             let dir = claude_md_with(existing);
 
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
             assert!(matches!(
                 outcome_of(&results, "CLAUDE.md"),
@@ -677,10 +724,10 @@ mod tests {
     #[test]
     fn merge_append_is_idempotent() {
         let dir = claude_md_with("# mine\n");
-        install(dir.path(), true).unwrap();
+        install(&CLAUDE_TMUX, dir.path(), true).unwrap();
         let once = read(&dir, "CLAUDE.md");
 
-        let results = install(dir.path(), true).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
@@ -692,7 +739,7 @@ mod tests {
     #[test]
     fn an_unclosed_fence_is_refused() {
         let dir = claude_md_with("```\nopen\n");
-        let results = install(dir.path(), true).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
             Outcome::Manual(ManualReason::Unstable)
@@ -705,9 +752,9 @@ mod tests {
         let big = claude_md_with(vec![b'a'; 1024 * 1024 + 1]);
         let bad = claude_md_with([0xff, 0xfe, b'x']);
 
-        let merged = install(big.path(), true).unwrap();
-        let plain = install(big.path(), false).unwrap();
-        let non_utf8 = install(bad.path(), true).unwrap();
+        let merged = install(&CLAUDE_TMUX, big.path(), true).unwrap();
+        let plain = install(&CLAUDE_TMUX, big.path(), false).unwrap();
+        let non_utf8 = install(&CLAUDE_TMUX, bad.path(), true).unwrap();
 
         assert!(matches!(
             outcome_of(&merged, "CLAUDE.md"),
@@ -727,7 +774,7 @@ mod tests {
     fn append_that_exactly_fits_one_mib_is_written() {
         let dir = claude_md_with(vec![b'a'; 1024 * 1024 - suffix_len()]);
 
-        let results = install(dir.path(), true).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
@@ -742,7 +789,7 @@ mod tests {
         let existing = vec![b'a'; 1024 * 1024 - suffix_len() + 1];
         let dir = claude_md_with(&existing);
 
-        let results = install(dir.path(), true).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
@@ -755,15 +802,15 @@ mod tests {
     fn crlf_suffix_is_counted_after_conversion() {
         // "a\r\n" ends in CRLF, so the suffix is CRLF-converted and longer.
         let base = "a\r\n";
-        let Append::Suffix(suffix) = detect::append_suffix(base) else {
+        let Append::Suffix(suffix) = detect::append_suffix(base, &doc()) else {
             panic!("expected a suffix");
         };
         let padding = 1024 * 1024 - base.len() - suffix.len();
         let fits = claude_md_with(format!("{}\r\n", "a".repeat(padding + 1)));
         let over = claude_md_with(format!("{}\r\n", "a".repeat(padding + 2)));
 
-        let fits_results = install(fits.path(), true).unwrap();
-        let over_results = install(over.path(), true).unwrap();
+        let fits_results = install(&CLAUDE_TMUX, fits.path(), true).unwrap();
+        let over_results = install(&CLAUDE_TMUX, over.path(), true).unwrap();
 
         assert!(matches!(
             outcome_of(&fits_results, "CLAUDE.md"),
@@ -778,7 +825,7 @@ mod tests {
     #[test]
     fn a_file_of_exactly_one_mib_is_read() {
         let dir = claude_md_with(vec![b'a'; 1024 * 1024]);
-        let results = install(dir.path(), false).unwrap();
+        let results = install(&CLAUDE_TMUX, dir.path(), false).unwrap();
         assert!(matches!(
             outcome_of(&results, "CLAUDE.md"),
             Outcome::Skipped { configured: false }
@@ -792,7 +839,7 @@ mod tests {
         let snapshot = read_bounded(&path).unwrap();
         fs::write(&path, "# mine, edited meanwhile").unwrap();
 
-        let outcome = append_section(&path, &snapshot);
+        let outcome = append_section(&doc(), &path, &snapshot);
 
         assert!(matches!(
             outcome,
@@ -808,7 +855,7 @@ mod tests {
         let snapshot = read_bounded(&path).unwrap();
         fs::remove_file(&path).unwrap();
 
-        let outcome = append_section(&path, &snapshot);
+        let outcome = append_section(&doc(), &path, &snapshot);
 
         assert!(matches!(
             outcome,
@@ -841,7 +888,7 @@ mod tests {
             fs::write(&theirs, "# theirs").unwrap();
             symlink(&theirs, dir.path().join("CLAUDE.md")).unwrap();
 
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
             assert!(matches!(
                 outcome_of(&results, "CLAUDE.md"),
@@ -861,7 +908,7 @@ mod tests {
             symlink(&real, dir.path().join(SETTINGS_PATH)).unwrap();
 
             for merge in [false, true] {
-                let results = install(dir.path(), merge).unwrap();
+                let results = install(&CLAUDE_TMUX, dir.path(), merge).unwrap();
                 assert!(matches!(
                     outcome_of(&results, SETTINGS_PATH),
                     Outcome::Skipped { configured: false }
@@ -871,7 +918,7 @@ mod tests {
 
             fs::remove_file(dir.path().join(SETTINGS_PATH)).unwrap();
             symlink(&dangling, dir.path().join(SETTINGS_PATH)).unwrap();
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
             assert!(matches!(
                 outcome_of(&results, SETTINGS_PATH),
                 Outcome::Skipped { configured: false }
@@ -886,7 +933,7 @@ mod tests {
             fs::write(outside.path().join("settings.local.json"), "{}").unwrap();
             symlink(outside.path(), dir.path().join(".claude")).unwrap();
 
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
             assert!(matches!(
                 outcome_of(&results, SETTINGS_PATH),
@@ -906,8 +953,8 @@ mod tests {
                 return;
             }
 
-            let merged = install(dir.path(), true).unwrap();
-            let plain = install(dir.path(), false).unwrap();
+            let merged = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
+            let plain = install(&CLAUDE_TMUX, dir.path(), false).unwrap();
 
             assert!(matches!(
                 outcome_of(&merged, "CLAUDE.md"),
@@ -926,7 +973,7 @@ mod tests {
             let link = dir.path().join("other-name");
             fs::hard_link(&path, &link).unwrap();
 
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
             assert!(matches!(
                 outcome_of(&results, "CLAUDE.md"),
@@ -944,7 +991,7 @@ mod tests {
             let path = dir.path().join("CLAUDE.md");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
 
-            let results = install(dir.path(), true).unwrap();
+            let results = install(&CLAUDE_TMUX, dir.path(), true).unwrap();
 
             assert!(matches!(
                 outcome_of(&results, "CLAUDE.md"),

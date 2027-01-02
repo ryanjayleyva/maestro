@@ -1534,6 +1534,42 @@ fn a_read_only_directory_failure_never_leaks_contents() {
 }
 
 #[test]
+fn temp_dir_removes_itself_and_its_contents() {
+    let dir = TempDir::new();
+    let path = dir.path().to_path_buf();
+    dir.seed("a/b.txt", b"x");
+    assert!(path.join("a/b.txt").is_file());
+    drop(dir);
+    assert!(!path.exists());
+}
+
+/// `failed:` goes to stderr but must read as part of the file list, so it sits
+/// between the file lines and the summary when both streams share a terminal.
+#[cfg(unix)]
+#[test]
+fn rich_failures_appear_between_the_file_lines_and_the_summary() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("docs"), "mine").unwrap();
+    let script = format!(
+        "'{}' add claude-tmux --color always --dir '{}' 2>&1",
+        env!("CARGO_BIN_EXE_maestro"),
+        dir.path().display()
+    );
+
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+
+    let text = text(&output.stdout);
+    let position = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} missing from:\n{text}"))
+    };
+    let added = position("added: .claude/settings.local.json");
+    let failed = position("failed: docs/agent-teams/README.md");
+    let summary = position("Done:");
+    assert!(added < failed && failed < summary, "{text}");
+}
+
+#[test]
 fn print_emits_every_template_file_and_only_the_merge_doc_is_reshaped() {
     for file in FILES {
         let output = run(&["print", "claude-tmux", file]);

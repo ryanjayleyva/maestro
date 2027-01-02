@@ -613,6 +613,16 @@ mod tests {
     }
 
     #[test]
+    fn a_vanished_file_is_reported_as_changed_not_unreadable() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("CLAUDE.md");
+        assert_eq!(
+            read_bounded(&missing).err(),
+            Some(ManualReason::ChangedWhileRunning)
+        );
+    }
+
+    #[test]
     fn merge_follows_the_templates_own_doc_path_not_a_fixed_name() {
         const OTHER: Template = Template::new(
             "other",
@@ -983,6 +993,24 @@ body
                 fs::read_to_string(&path).unwrap(),
                 fs::read_to_string(&link).unwrap()
             );
+        }
+
+        #[test]
+        fn append_is_refused_when_only_the_change_time_moved() {
+            let dir = claude_md_with("# mine\n");
+            let path = dir.path().join("CLAUDE.md");
+            let snapshot = read_bounded(&path).unwrap();
+
+            // A mode change moves ctime but not the length or mtime. The pause
+            // outlasts coarse file system clocks.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            assert!(matches!(
+                append_section(&doc(), &path, &snapshot),
+                Outcome::Manual(ManualReason::ChangedWhileRunning)
+            ));
+            assert_eq!(fs::read_to_string(&path).unwrap(), "# mine\n");
         }
 
         #[test]

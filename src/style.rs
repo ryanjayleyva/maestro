@@ -2,7 +2,7 @@
 //! module never reads the environment or a terminal.
 //!
 //! Decoration is deliberately small: ASCII glyphs and layout for humans, and
-//! color (ANSI SGR) on the banner only. Messages themselves are never colored.
+//! a subtle ANSI SGR palette mirroring ~/Developer/ttyr/src/ui.rs.
 
 use crate::cli::ColorChoice;
 
@@ -31,8 +31,31 @@ const BANNER: [&str; 4] = [
     r"|_| |_| |_|\__,_|\___||___/\__|_|  \___/",
 ];
 
-const BANNER_START: &str = "\x1b[1;36m";
-const BANNER_END: &str = "\x1b[0m";
+/// ANSI SGR palette mirroring ~/Developer/ttyr/src/ui.rs:
+/// Accent = yellow + BOLD, Bold = BOLD, Dim = DarkGray fg,
+/// Hint = DIM modifier, Error = Red fg. Default text carries no SGR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paint {
+    Accent,
+    Bold,
+    Dim,
+    Hint,
+    Error,
+}
+
+const RESET: &str = "\x1b[0m";
+
+impl Paint {
+    const fn code(self) -> &'static str {
+        match self {
+            Paint::Accent => "1;33",
+            Paint::Bold => "1",
+            Paint::Dim => "90",
+            Paint::Hint => "2",
+            Paint::Error => "31",
+        }
+    }
+}
 
 impl Style {
     /// No decoration at all: today's stable output.
@@ -70,6 +93,16 @@ impl Style {
         }
     }
 
+    /// Wrap `text` in an SGR code from the palette, or return it unchanged
+    /// when color is off.
+    pub fn paint(&self, paint: Paint, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{}m{text}{RESET}", paint.code())
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// The banner lines followed by one blank line; empty unless rich.
     pub fn banner(&self) -> Vec<String> {
         if !self.rich {
@@ -77,13 +110,7 @@ impl Style {
         }
         let mut lines: Vec<String> = BANNER
             .iter()
-            .map(|line| {
-                if self.color {
-                    format!("{BANNER_START}{line}{BANNER_END}")
-                } else {
-                    (*line).to_owned()
-                }
-            })
+            .map(|line| self.paint(Paint::Accent, line))
             .collect();
         lines.push(String::new());
         lines
@@ -158,10 +185,18 @@ mod tests {
         }
     }
 
+    /// Visible width: the banner art is ASCII, so stripping the palette codes
+    /// leaves the printed columns.
+    fn visible_width(line: &str) -> usize {
+        line.replace("\x1b[1;33m", "").replace("\x1b[0m", "").len()
+    }
+
     #[test]
     fn banner_art_fits_in_72_columns() {
-        for line in RICH_NO_COLOR.banner() {
-            assert!(line.len() <= 72, "too wide: {line:?}");
+        for style in [RICH_NO_COLOR, RICH_COLOR] {
+            for line in style.banner() {
+                assert!(visible_width(&line) <= 72, "too wide: {line:?}");
+            }
         }
     }
 
@@ -174,14 +209,44 @@ mod tests {
         let (blank, art) = colored.split_last().unwrap();
         assert!(blank.is_empty());
         for line in art {
-            assert!(line.starts_with(BANNER_START) && line.ends_with(BANNER_END));
+            assert!(line.starts_with("\x1b[1;33m") && line.ends_with("\x1b[0m"));
         }
     }
 
     #[test]
     fn colored_banner_has_the_same_art_as_uncolored() {
-        let strip = |line: &String| line.replace(BANNER_START, "").replace(BANNER_END, "");
+        let strip = |line: &String| line.replace("\x1b[1;33m", "").replace("\x1b[0m", "");
         let colored: Vec<String> = RICH_COLOR.banner().iter().map(strip).collect();
         assert_eq!(colored, RICH_NO_COLOR.banner());
+    }
+
+    #[test]
+    fn palette_matches_the_ttyr_ui_codes() {
+        for (paint, code) in [
+            (Paint::Accent, "\x1b[1;33m"),
+            (Paint::Bold, "\x1b[1m"),
+            (Paint::Dim, "\x1b[90m"),
+            (Paint::Hint, "\x1b[2m"),
+            (Paint::Error, "\x1b[31m"),
+        ] {
+            assert_eq!(
+                RICH_COLOR.paint(paint, "text"),
+                format!("{code}text\x1b[0m")
+            );
+        }
+    }
+
+    #[test]
+    fn paint_is_unchanged_when_color_is_off() {
+        for paint in [
+            Paint::Accent,
+            Paint::Bold,
+            Paint::Dim,
+            Paint::Hint,
+            Paint::Error,
+        ] {
+            assert_eq!(RICH_NO_COLOR.paint(paint, "text"), "text");
+            assert_eq!(Style::plain().paint(paint, "text"), "text");
+        }
     }
 }

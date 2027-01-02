@@ -1257,6 +1257,36 @@ fn merge_flag_works_in_any_position() {
 
 const MIB: usize = 1024 * 1024;
 
+#[test]
+fn fresh_add_writes_the_pointer_section_and_no_at_sign() {
+    let dir = TempDir::new();
+
+    run(&add_args(dir.path(), &[]));
+
+    let claude_md = text(&read(dir.path(), "CLAUDE.md"));
+    assert_eq!(claude_md, template_file("CLAUDE.md"));
+    assert_eq!(
+        heading(),
+        "## Multi-agent orchestration (Claude Code agent teams + tmux)"
+    );
+    assert!(
+        claude_md.starts_with(&format!("# Project Instructions\n\n{}\n", heading())),
+        "{claude_md}"
+    );
+    assert!(
+        claude_md.contains("docs/agent-teams/README.md"),
+        "{claude_md}"
+    );
+    assert!(!claude_md.contains('@'), "{claude_md}");
+    let readme = text(&read(dir.path(), "docs/agent-teams/README.md"));
+    assert!(readme.contains("maestro print settings"), "{readme}");
+    assert!(readme.contains("teammateMode"), "{readme}");
+    assert!(
+        readme.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"),
+        "{readme}"
+    );
+}
+
 /// `--merge` must keep the file at or under 1 MiB. Each case is the last bytes
 /// of the existing file and the separator+section that the append adds.
 #[test]

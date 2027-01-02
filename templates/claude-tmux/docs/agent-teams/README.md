@@ -2,11 +2,26 @@
 
 Source of truth: https://code.claude.com/docs/en/agent-teams
 
-## Setup (already done by this template)
-- `.claude/settings.local.json` sets `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`
-  and `teammateMode: "tmux"`.
-- `teammateMode: "tmux"` is what opens each teammate in its own tmux pane. The
-  prompt does not control that.
+## Must hold
+- Start a team only when the user asked for one or agreed to it. Teams cost more tokens than one session.
+- One team per session, no nested teams. Give each teammate its own files or area.
+- Run the team in its own new tmux window. The team leader validates the work and reports to the main session, which validates it again before calling it done.
+- This never overrides the project's other rules.
+
+## Setup
+Agent teams need two keys in `.claude/settings.local.json`. maestro adds that file only on the machine where it ran and only if it was absent. The file is per developer, so it may be missing or lack these keys on yours:
+
+```json
+{
+  "teammateMode": "tmux",
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  }
+}
+```
+
+- If the file or a key is absent, add it by hand (`env` is an object; keep your other keys). `maestro print settings` prints this snippet.
+- `teammateMode: "tmux"` is what opens each teammate in its own tmux pane. The prompt does not control that.
 
 ## Prerequisites (per machine, not automated)
 1. Install tmux (`brew install tmux` on macOS).

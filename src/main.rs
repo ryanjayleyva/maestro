@@ -1,4 +1,5 @@
 mod cli;
+mod detect;
 mod doctor;
 mod error;
 mod install;
@@ -65,15 +66,19 @@ fn main() -> ExitCode {
 fn run(parsed: Parsed, terminal: &Terminal) -> Result<ExitCode, Error> {
     let stdout_style = terminal.stdout_style(parsed.color);
     match parsed.command {
-        Command::Add { template, dir } => add(&template, &dir, &stdout_style),
+        Command::Add {
+            template,
+            dir,
+            merge,
+        } => add(&template, &dir, merge, &stdout_style),
         Command::Doctor => Ok(doctor(&stdout_style)),
         Command::Print { target } => Ok(print(&target)),
     }
 }
 
-fn add(template: &Template, dir: &Path, style: &Style) -> Result<ExitCode, Error> {
+fn add(template: &Template, dir: &Path, merge: bool, style: &Style) -> Result<ExitCode, Error> {
     let results = match template {
-        Template::ClaudeTmux => install::install(dir)?,
+        Template::ClaudeTmux => install::install(dir, merge)?,
     };
 
     // One render covers both streams, so `failed:` lines on stderr follow the

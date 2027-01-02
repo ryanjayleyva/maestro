@@ -19,6 +19,7 @@ pub enum Glyph {
     Added,
     Skipped,
     Failed,
+    Warn,
     Ok,
     Next,
 }
@@ -64,6 +65,7 @@ impl Style {
             Glyph::Added | Glyph::Ok => "+",
             Glyph::Skipped => "-",
             Glyph::Failed => "x",
+            Glyph::Warn => "!",
             Glyph::Next => ">",
         }
     }

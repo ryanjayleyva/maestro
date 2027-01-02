@@ -15,75 +15,18 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CLAUDE_MD: &str = "CLAUDE.md";
-const SETTINGS: &str = ".claude/settings.local.json";
-const README: &str = "docs/agent-teams/README.md";
+mod common;
+use common::{CLAUDE_MD, README, SETTINGS, TempDir, heading};
 use std::time::{Duration, Instant, SystemTime};
 
 const SENTINEL: &str = "SENTINEL_d41d8cd9_do_not_print";
 const WATCHDOG: Duration = Duration::from_secs(20);
 
 // ---------------------------------------------------------------- harness
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "maestro-adv-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-
-    fn join(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    /// Writes `bytes` at `rel`, creating parent directories.
-    fn seed(&self, rel: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        // Tests chmod things read-only; make the tree removable again.
-        restore_permissions(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn restore_permissions(dir: &Path) {
-    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => restore_permissions(&path),
-            Ok(meta) if meta.is_file() => {
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
-            }
-            _ => {}
-        }
-    }
-}
 
 struct Run {
     code: Option<i32>,
@@ -238,19 +181,6 @@ fn assert_no_leak(run: &Run, needles: &[&str]) {
             "file content leaked into output: {needle:?}\n---\n{all}"
         );
     }
-}
-
-/// The template's section heading, read from the template source of truth.
-fn heading() -> String {
-    let template = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/claude-tmux/CLAUDE.md"),
-    )
-    .unwrap();
-    template
-        .lines()
-        .find(|line| line.starts_with("## "))
-        .expect("template has a section heading")
-        .to_string()
 }
 
 fn is_root() -> bool {

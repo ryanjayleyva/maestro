@@ -122,6 +122,34 @@ mod tests {
     }
 
     #[test]
+    fn claude_md_heading_is_pinned() {
+        assert_eq!(
+            claude_md_heading(),
+            "## Multi-agent orchestration (Claude Code agent teams + tmux)"
+        );
+    }
+
+    #[test]
+    fn template_claude_md_has_no_at_sign() {
+        // A bare `@path` would be an eager import that loads the docs README
+        // into every session.
+        assert!(!contents_of(CLAUDE_MD).contains('@'));
+    }
+
+    #[test]
+    fn docs_readme_leads_with_rules_and_has_conditional_setup() {
+        let readme = contents_of("docs/agent-teams/README.md");
+        let head: String = readme.lines().take(12).collect::<Vec<_>>().join("\n");
+        assert!(head.contains("tmux window") && head.contains("validates"));
+        assert!(!readme.contains("already done by this template"));
+        assert!(
+            readme.contains(settings_json().trim_end()),
+            "snippet drifted"
+        );
+        assert!(readme.contains("teammateMode") && readme.contains("maestro print settings"));
+    }
+
+    #[test]
     fn section_drops_the_title_and_trailing_newlines() {
         assert_eq!(section_without_title("# T\n\n## S\nbody\n\n"), "## S\nbody");
         assert_eq!(section_without_title("plain\n"), "plain");

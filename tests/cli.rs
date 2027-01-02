@@ -324,3 +324,401 @@ fn doctor_rejects_dir_as_usage_error() {
     assert!(stderr.contains("usage:"), "{stderr}");
     assert!(stderr.contains("maestro doctor"), "{stderr}");
 }
+
+// ---- rich output, `--color` and `print` ----------------------------------
+
+const ESC: char = '\x1b';
+
+/// Runs maestro with piped streams and no color-related environment, so only
+/// the arguments decide the style.
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .args(args)
+        .env_remove("NO_COLOR")
+        .env_remove("TERM")
+        .output()
+        .unwrap()
+}
+
+fn add_args<'a>(dir: &'a Path, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["add", "claude-tmux", "--dir", dir.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    args
+}
+
+/// Lines before the first blank line: the banner of rich output.
+fn banner_of(stdout: &str) -> Vec<&str> {
+    stdout.lines().take_while(|line| !line.is_empty()).collect()
+}
+
+/// Everything after the banner and its trailing blank line.
+fn after_banner(stdout: &str) -> &str {
+    let banner_len: usize = banner_of(stdout).iter().map(|l| l.len() + 1).sum();
+    &stdout[banner_len + 1..]
+}
+
+fn template_file(relative: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("templates/claude-tmux")
+        .join(relative);
+    fs::read_to_string(path).unwrap()
+}
+
+/// The `CLAUDE.md` section `print claude-md` promises: a blank line, then the
+/// template without its title, every line newline-terminated.
+fn expected_claude_md_print() -> String {
+    let full = template_file("CLAUDE.md");
+    let start = full.find("\n## ").unwrap() + 1;
+    format!("\n{}\n", full[start..].trim_end())
+}
+
+fn assert_plain(output: &Output) {
+    let stdout = text(&output.stdout);
+    let stderr = text(&output.stderr);
+    assert!(!stdout.contains(ESC), "{stdout:?}");
+    assert!(!stderr.contains(ESC), "{stderr:?}");
+}
+
+#[test]
+fn piped_add_and_doctor_have_no_escape_and_no_banner() {
+    let dir = TempDir::new();
+    let added = run(&add_args(dir.path(), &[]));
+    assert_plain(&added);
+    let stdout = text(&added.stdout);
+    assert!(stdout.starts_with("added: CLAUDE.md\n"), "{stdout}");
+
+    let empty = TempDir::new();
+    let output = doctor(empty.path(), None);
+    assert_plain(&output);
+    assert!(text(&output.stdout).starts_with("tmux: "));
+}
+
+#[test]
+fn piped_add_golden_first_and_second_run() {
+    let dir = TempDir::new();
+
+    let first = text(&run(&add_args(dir.path(), &[])).stdout);
+    assert_eq!(
+        first,
+        "added: CLAUDE.md\nadded: .claude/settings.local.json\nadded: docs/agent-teams/README.md\n"
+    );
+
+    let second = text(&run(&add_args(dir.path(), &[])).stdout);
+    assert!(
+        second.starts_with(
+            "skipped (exists): CLAUDE.md\nskipped (exists): .claude/settings.local.json\nskipped (exists): docs/agent-teams/README.md\n"
+        ),
+        "{second}"
+    );
+    assert!(!second.contains(ESC), "{second:?}");
+}
+
+#[test]
+fn no_color_and_dumb_terminal_match_piped_bytes() {
+    let baseline_dir = TempDir::new();
+    let baseline = run(&add_args(baseline_dir.path(), &[]));
+
+    for (name, value) in [("NO_COLOR", "1"), ("TERM", "dumb")] {
+        let dir = TempDir::new();
+        let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+            .args(add_args(dir.path(), &[]))
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, baseline.stdout, "{name}");
+        assert_eq!(output.stderr, baseline.stderr, "{name}");
+    }
+}
+
+#[test]
+fn color_never_equals_piped_bytes() {
+    let piped_dir = TempDir::new();
+    let never_dir = TempDir::new();
+
+    let piped = run(&add_args(piped_dir.path(), &[]));
+    let never = run(&add_args(never_dir.path(), &["--color", "never"]));
+
+    assert_eq!(never.stdout, piped.stdout);
+    assert_eq!(never.stderr, piped.stderr);
+    assert_eq!(never.status.code(), Some(0));
+}
+
+#[test]
+fn color_always_add_has_banner_and_escape_only_on_banner() {
+    let dir = TempDir::new();
+
+    let output = run(&add_args(dir.path(), &["--color", "always"]));
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.is_ascii(), "{stdout}");
+
+    let banner = banner_of(&stdout);
+    assert!((1..=6).contains(&banner.len()), "{banner:?}");
+    assert!(
+        banner.iter().all(|line| line.len() <= 72 + 16),
+        "{banner:?}"
+    );
+    assert!(stdout.contains(ESC), "banner should carry color");
+    assert!(banner.iter().any(|line| line.contains(ESC)));
+
+    let rest = after_banner(&stdout);
+    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(!rest.is_empty());
+    for file in FILES {
+        assert!(rest.contains(&format!("added: {file}")), "{rest}");
+    }
+}
+
+#[test]
+fn color_always_second_run_keeps_skipped_lines_and_print_next_steps() {
+    let dir = TempDir::new();
+    run(&add_args(dir.path(), &[]));
+
+    // Default `--dir` (the current directory), so the commands are unprefixed.
+    let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .args(["add", "claude-tmux", "--color", "always"])
+        .current_dir(dir.path())
+        .env_remove("NO_COLOR")
+        .env_remove("TERM")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.is_ascii(), "{stdout}");
+    let rest = after_banner(&stdout);
+    assert!(!rest.contains(ESC), "{rest:?}");
+    for file in FILES {
+        assert!(
+            rest.contains(&format!("skipped (exists): {file}")),
+            "{rest}"
+        );
+    }
+    assert!(!rest.contains("added:"), "{rest}");
+    assert!(
+        rest.contains("maestro print claude-md >> CLAUDE.md"),
+        "{rest}"
+    );
+    assert!(rest.contains("maestro print settings"), "{rest}");
+}
+
+#[test]
+fn color_always_failure_stays_on_stderr_without_a_banner() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("docs"), "mine").unwrap();
+
+    let output = run(&add_args(dir.path(), &["--color", "always"]));
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("failed:"), "{stderr}");
+    assert!(stderr.is_ascii(), "{stderr}");
+    assert!(!stderr.contains(ESC), "{stderr:?}");
+    let stdout = text(&output.stdout);
+    assert!(!stdout.contains("failed:"), "{stdout}");
+    assert!(stdout.contains("added: CLAUDE.md"), "{stdout}");
+    assert_eq!(fs::read_to_string(dir.path().join("docs")).unwrap(), "mine");
+}
+
+#[test]
+fn color_flag_without_or_with_a_bad_value_is_a_usage_error() {
+    let cases: [&[&str]; 4] = [
+        &["add", "claude-tmux", "--color"],
+        &["add", "claude-tmux", "--color", "sometimes"],
+        &["doctor", "--color"],
+        &["doctor", "--color", "rainbow"],
+    ];
+    for args in cases {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("maestro:"), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_color_always_keeps_prefixes_and_never_prints_the_session_variable() {
+    let bin = dir_with_healthy_tmux();
+    let output = doctor_command(bin.path(), Some("/private/socket,1234,0"))
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.is_ascii(), "{stdout}");
+    let rest = after_banner(&stdout);
+    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(rest.contains("tmux: found (tmux 3.4)"), "{rest}");
+    assert!(rest.contains("session: inside tmux"), "{rest}");
+    for fragment in ["/private/socket", "1234"] {
+        assert!(!stdout.contains(fragment), "{fragment} in {stdout}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_color_always_outside_a_session_suggests_starting_tmux() {
+    let bin = dir_with_healthy_tmux();
+    let output = doctor_command(bin.path(), None)
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("Next:"), "{stdout}");
+    assert!(!stdout.contains("install"), "{stdout}");
+}
+
+#[test]
+fn doctor_color_always_suggests_installing_only_when_tmux_is_missing() {
+    let empty = TempDir::new();
+    let output = doctor_command(empty.path(), None)
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = text(&output.stdout);
+    let rest = after_banner(&stdout);
+    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(rest.contains("tmux: not found on PATH"), "{rest}");
+    assert!(rest.contains("hint: install tmux"), "{rest}");
+    assert!(rest.contains("Next: install tmux"), "{rest}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_color_always_broken_tmux_has_no_install_advice() {
+    let bin = dir_with_fake_tmux("exit 3");
+    let output = doctor_command(bin.path(), None)
+        .args(["--color", "always"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("hint: check that tmux works"), "{stdout}");
+    assert!(!stdout.contains("install"), "{stdout}");
+}
+
+#[test]
+fn print_claude_md_is_the_raw_section_with_a_leading_blank_line() {
+    let output = run(&["print", "claude-md"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert_eq!(stdout, expected_claude_md_print());
+    assert!(stdout.starts_with('\n'));
+    assert!(stdout.ends_with('\n'));
+}
+
+#[test]
+fn print_ignores_color_always() {
+    let plain = run(&["print", "claude-md"]);
+    let forced = run(&["print", "--color", "always", "claude-md"]);
+    let forced_after = run(&["print", "claude-md", "--color", "always"]);
+
+    assert_eq!(forced.status.code(), Some(0));
+    assert!(forced.stderr.is_empty());
+    assert!(!text(&forced.stdout).contains(ESC));
+    assert_eq!(forced.stdout, plain.stdout);
+    assert_eq!(forced_after.stdout, plain.stdout);
+
+    let settings = run(&["print", "settings", "--color", "always"]);
+    assert!(!text(&settings.stdout).contains(ESC));
+}
+
+#[test]
+fn print_settings_is_the_template_json() {
+    let output = run(&["print", "settings"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    let template = template_file(".claude/settings.local.json");
+    assert_eq!(stdout.trim_end(), template.trim_end());
+    assert!(stdout.ends_with('\n'));
+    assert!(stdout.contains("teammateMode"), "{stdout}");
+}
+
+#[test]
+fn print_without_or_with_a_bad_target_or_dir_is_a_usage_error() {
+    let cases: [&[&str]; 3] = [
+        &["print"],
+        &["print", "nonsense"],
+        &["print", "--dir", "x", "claude-md"],
+    ];
+    for args in cases {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("maestro:"), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+    }
+    let stderr = text(&run(&["print", "--dir", "x", "claude-md"]).stderr);
+    assert!(stderr.contains("--dir is only valid with add"), "{stderr}");
+}
+
+/// Simulates `maestro print claude-md >> CLAUDE.md`: the existing text keeps
+/// its bytes and the section lands after a blank line.
+#[test]
+fn appending_print_output_to_an_existing_claude_md_keeps_it_intact() {
+    let dir = TempDir::new();
+    let claude_md = dir.path().join("CLAUDE.md");
+    let mine = "# Mine\n\nKeep this.\n";
+    fs::write(&claude_md, mine).unwrap();
+
+    let printed = run(&["print", "claude-md"]).stdout;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&claude_md)
+        .unwrap();
+    io::Write::write_all(&mut file, &printed).unwrap();
+    drop(file);
+
+    let result = fs::read_to_string(&claude_md).unwrap();
+    assert_eq!(result, format!("{mine}{}", expected_claude_md_print()));
+    assert!(result.contains("\n\n## Multi-agent"), "{result}");
+}
+
+/// With `--dir`, the Next steps name the directory; only a path with unsafe
+/// characters is single-quoted, so the line still pastes into a shell.
+#[test]
+fn color_always_next_steps_carry_the_dir_and_quote_it_only_when_needed() {
+    let cases = [
+        ("proj", "maestro print claude-md >> proj/CLAUDE.md"),
+        ("my proj", "maestro print claude-md >> 'my proj/CLAUDE.md'"),
+    ];
+    for (name, expected) in cases {
+        let parent = TempDir::new();
+        fs::create_dir(parent.path().join(name)).unwrap();
+        let maestro_in_parent = |extra: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_maestro"))
+                .args(["add", "claude-tmux", "--dir", name])
+                .args(extra)
+                .current_dir(parent.path())
+                .env_remove("NO_COLOR")
+                .env_remove("TERM")
+                .output()
+                .unwrap()
+        };
+        maestro_in_parent(&[]);
+
+        let output = maestro_in_parent(&["--color", "always"]);
+
+        assert_eq!(output.status.code(), Some(0), "{name}");
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains(expected), "{name}: {stdout}");
+    }
+}

@@ -190,8 +190,12 @@ Ask for "an agent team" explicitly. Otherwise Claude may use plain subagents.
 
 On a terminal, `add` and `doctor` print a richer layout: an ASCII `maestro`
 banner, a glyph on each line (`+` done, `-` skipped, `x` failed, `!` warning,
-`>` next), a summary, and a "Next steps" list. Only the banner is colored.
-Piped or redirected output is plain and has no color. The summary says
+`>` next), a summary, and a "Next steps" list. Color is subtle and semantic:
+the banner is bold yellow, failures are red, hints are dimmed and indented
+details are dark gray, and the summary and "Next steps" heading are bold.
+Everything else, including added/skipped lines and commands, stays default. With
+the default `--color auto`, output is plain and has no color when stdout is not
+a terminal. The summary says
 `Nothing was overwritten.` Rich output also adds a next step to add
 `.claude/settings.local.json` to `.gitignore` (if it is not already ignored) when
 maestro just created that file.
@@ -199,7 +203,7 @@ maestro just created that file.
 | Flag / variable | Effect |
 |---|---|
 | `--color auto` | Default. Rich layout only when stdout is a terminal. |
-| `--color always` | Rich layout and a colored banner, even when piped. Overrides `NO_COLOR` and `TERM=dumb`. |
+| `--color always` | Rich layout and the subtle color palette, even when piped. Overrides `NO_COLOR` and `TERM=dumb`. |
 | `--color never` | Plain output, always. |
 | `NO_COLOR` (non-empty) | With `auto`, no ANSI color. The rich layout stays on a terminal. |
 | `TERM=dumb` | With `auto`, no ANSI color, same as `NO_COLOR`. |

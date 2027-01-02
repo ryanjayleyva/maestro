@@ -1095,3 +1095,45 @@ fn opening_flags_sanity_for_the_harness_itself() {
         0o600
     );
 }
+
+#[test]
+fn a_refused_merge_does_not_suggest_running_merge_again() {
+    let dir = TempDir::new();
+    let real = dir.seed("real.md", b"# mine\n");
+    symlink(&real, dir.join(CLAUDE_MD)).unwrap();
+    let target = dir.path().to_str().unwrap();
+    let hint = "Or let maestro append";
+
+    let plain_skip = run_in(
+        None,
+        &["add", "claude-tmux", "--dir", target, "--color", "always"],
+        &[],
+    );
+    assert!(plain_skip.out().contains(hint), "{}", plain_skip.out());
+
+    let merged = run_in(
+        None,
+        &[
+            "add",
+            "claude-tmux",
+            "--dir",
+            target,
+            "--merge",
+            "--color",
+            "always",
+        ],
+        &[],
+    );
+    assert!(
+        merged.out().contains("manual: CLAUDE.md"),
+        "{}",
+        merged.out()
+    );
+    assert!(!merged.out().contains(hint), "{}", merged.out());
+    assert!(
+        merged
+            .out()
+            .contains("maestro print claude-tmux CLAUDE.md >>")
+    );
+    assert_eq!(fs::read(&real).unwrap(), b"# mine\n");
+}

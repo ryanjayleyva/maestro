@@ -4,7 +4,7 @@
 //! fixed reasons.
 
 use crate::install::{FileResult, Outcome};
-use crate::style::{Glyph, Style};
+use crate::style::{Glyph, Paint, Style};
 use crate::template::{Template, TemplateFile};
 use std::path::{Path, PathBuf};
 
@@ -240,24 +240,24 @@ fn render_rich(template: &Template, results: &[FileResult], style: &Style, dir: 
                 Some(format!("not appended ({reason}); left unchanged")),
             ),
             Outcome::Failed(error) => {
-                report.stderr.push(line(
-                    Glyph::Failed,
-                    format!("{headline}: {}", failed_text(error)),
-                ));
+                let failed = line(Glyph::Failed, format!("{headline}: {}", failed_text(error)));
+                report.stderr.push(style.paint(Paint::Error, &failed));
                 continue;
             }
         };
         report.stdout.push(line(glyph, headline));
         report
             .stdout
-            .extend(detail.map(|text| format!("    {text}")));
+            .extend(detail.map(|text| style.paint(Paint::Dim, &format!("    {text}"))));
     }
     report.stdout_head = report.stdout.len();
     // The banner already ends with a blank line; do not stack a second one.
     if report.stdout.last().is_some_and(|line| !line.is_empty()) {
         report.stdout.push(String::new());
     }
-    report.stdout.push(summary(results));
+    report
+        .stdout
+        .push(style.paint(Paint::Bold, &summary(results)));
     report.stdout.push(String::new());
 
     let steps = next_steps(template, results);
@@ -270,11 +270,12 @@ fn render_rich(template: &Template, results: &[FileResult], style: &Style, dir: 
             NextStep::AddMergeDocSection(_) | NextStep::MergeSettings(_)
         )
     });
-    report.stdout.push(if by_hand && !appended {
-        "Next steps (your files were left untouched)".to_owned()
+    let heading = if by_hand && !appended {
+        "Next steps (your files were left untouched)"
     } else {
-        "Next steps".to_owned()
-    });
+        "Next steps"
+    };
+    report.stdout.push(style.paint(Paint::Bold, heading));
     for (number, step) in steps.iter().enumerate() {
         report
             .stdout
@@ -648,7 +649,7 @@ mod tests {
         render(&TEST, results, &RICH, Path::new(dir))
     }
 
-    /// Everything after the banner, which is the only part allowed to carry ESC.
+    /// Everything after the banner.
     fn without_banner(lines: &[String]) -> &[String] {
         let banner = RICH.banner().len();
         &lines[banner..]
@@ -844,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_has_no_escape_outside_the_banner() {
+    fn rich_color_paints_failures_details_summary_and_heading() {
         let style = Style {
             rich: true,
             color: true,
@@ -860,8 +861,32 @@ mod tests {
             Path::new("."),
         );
         let banner = style.banner().len();
-        assert!(report.stdout[banner..].iter().all(|l| !l.contains('\x1b')));
-        assert!(report.stderr.iter().all(|l| !l.contains('\x1b')));
+        assert_eq!(
+            &report.stdout[banner..],
+            [
+                "- skipped (exists): CLAUDE.md".to_owned(),
+                style.paint(Paint::Dim, "    left unchanged"),
+                "+ added: a".to_owned(),
+                String::new(),
+                style.paint(
+                    Paint::Bold,
+                    "Done: 1 added, 1 skipped, 1 failed. Nothing was overwritten.",
+                ),
+                String::new(),
+                style.paint(Paint::Bold, "Next steps (your files were left untouched)"),
+                "  1. Add the maestro section to CLAUDE.md:".to_owned(),
+                "       maestro print claude-tmux CLAUDE.md >> CLAUDE.md".to_owned(),
+                "  2. Fix the cause above, then re-run `maestro add claude-tmux`.".to_owned(),
+                "     Existing files are left unchanged.".to_owned(),
+                String::new(),
+                "  Or let maestro append the CLAUDE.md section:".to_owned(),
+                "       maestro add claude-tmux --merge".to_owned(),
+            ]
+        );
+        assert_eq!(
+            report.stderr,
+            [style.paint(Paint::Error, "x failed: c: boom")]
+        );
     }
 
     #[test]

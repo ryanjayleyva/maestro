@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use style::{Glyph, Style};
+use style::{Glyph, Paint, Style};
 use template::{Template, TemplateFile};
 
 /// What the process environment says about the terminal. This is the only
@@ -124,14 +124,22 @@ fn exit_code(failed: bool) -> ExitCode {
 }
 
 /// Plain: exactly `maestro: <message>`. Rich: a glyph and, where a next step is
-/// known, a hint line. Layout only; error text is never colored.
+/// known, a hint line. Errors are red and hints dim when color is on. The
+/// message is split into physical lines so a multi-line usage error resets its
+/// color on each line.
 fn error_lines(error: &Error, style: &Style) -> Vec<String> {
+    let message = error.to_string();
+    let mut parts = message.lines();
+    let head = parts.next().unwrap_or("");
     if !style.rich {
         return vec![format!("maestro: {error}")];
     }
-    let mut lines = vec![format!("{} maestro: {error}", style.glyph(Glyph::Failed))];
+    let glyph = style.glyph(Glyph::Failed);
+    let mut lines = vec![style.paint(Paint::Error, &format!("{glyph} maestro: {head}"))];
+    lines.extend(parts.map(|part| style.paint(Paint::Error, part)));
     if let Some(hint) = hint(error) {
-        lines.push(format!("{} hint: {hint}", style.glyph(Glyph::Next)));
+        let hint = format!("{} hint: {hint}", style.glyph(Glyph::Next));
+        lines.push(style.paint(Paint::Hint, &hint));
     }
     lines
 }
@@ -206,17 +214,37 @@ mod tests {
     }
 
     #[test]
-    fn rich_errors_with_color_still_carry_no_ansi() {
+    fn rich_errors_with_color_are_red_with_a_dim_hint() {
         let style = Style {
             rich: true,
             color: true,
         };
         let error = Error::TargetNotDirectory(PathBuf::from("f"));
-        assert!(
-            error_lines(&error, &style)
-                .iter()
-                .all(|line| !line.contains('\x1b'))
+        assert_eq!(
+            error_lines(&error, &style),
+            [
+                style.paint(Paint::Error, "x maestro: target is not a directory: f"),
+                style.paint(
+                    Paint::Hint,
+                    "> hint: --dir must point to your project folder, not a file"
+                ),
+            ]
         );
+    }
+
+    #[test]
+    fn usage_errors_are_red_per_line_and_only_the_first_has_the_prefix() {
+        let style = Style {
+            rich: true,
+            color: true,
+        };
+        let error = Error::Usage("bad arg\nusage: maestro doctor\n  run it".to_owned());
+        let lines = error_lines(&error, &style);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], style.paint(Paint::Error, "x maestro: bad arg"));
+        assert_eq!(lines[1], style.paint(Paint::Error, "usage: maestro doctor"));
+        assert_eq!(lines[2], style.paint(Paint::Error, "  run it"));
+        assert!(lines.iter().all(|line| !line.contains('\n')));
     }
 
     #[test]

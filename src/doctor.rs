@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::process::Command;
 
-use crate::style::{Glyph, Style};
+use crate::style::{Glyph, Paint, Style};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tmux {
@@ -146,8 +146,14 @@ fn rich_lines(findings: &Findings, style: &Style) -> Vec<String> {
     } else {
         Glyph::Skipped
     };
+    let tmux = format!("{} {}", style.glyph(tmux_glyph), tmux_line(&findings.tmux));
+    let tmux = if findings.is_healthy() {
+        tmux
+    } else {
+        style.paint(Paint::Error, &tmux)
+    };
     let mut lines = vec![
-        format!("{} {}", style.glyph(tmux_glyph), tmux_line(&findings.tmux)),
+        tmux,
         format!(
             "{} {}",
             style.glyph(session_glyph),
@@ -156,14 +162,14 @@ fn rich_lines(findings: &Findings, style: &Style) -> Vec<String> {
     ];
     let next = style.glyph(Glyph::Next);
     if let Some(hint) = hint_line(&findings.tmux) {
-        lines.push(format!("{next} {hint}"));
+        lines.push(style.paint(Paint::Hint, &format!("{next} {hint}")));
     }
     if let Some(step) = next_line(findings) {
         // A healthy run has only this line, so it is set apart from the findings.
         if findings.is_healthy() {
             lines.push(String::new());
         }
-        lines.push(format!("{next} {step}"));
+        lines.push(style.paint(Paint::Hint, &format!("{next} {step}")));
     }
     lines
 }
@@ -410,18 +416,67 @@ mod tests {
     }
 
     #[test]
-    fn rich_output_has_no_escape_outside_the_banner() {
+    fn rich_color_paints_failures_red_and_hints_dim() {
         let style = Style {
             rich: true,
             color: true,
         };
         let banner_len = style.banner().len();
-        for findings in [found("tmux 3.4", false), not_found(true), failed(false)] {
-            let lines = render(&findings, &style);
-            for line in &lines[banner_len..] {
-                assert!(!line.contains('\x1b'), "{line:?}");
-                assert!(line.is_ascii(), "{line:?}");
-            }
-        }
+
+        let healthy = render(&found("tmux 3.4", false), &style);
+        assert_eq!(
+            &healthy[banner_len..],
+            [
+                "+ tmux: found (tmux 3.4)".to_owned(),
+                "- session: not inside tmux".to_owned(),
+                String::new(),
+                style.paint(
+                    Paint::Hint,
+                    "> Next: run `tmux new -s work`, then start `claude` there.",
+                ),
+            ]
+        );
+
+        let missing = render(&not_found(true), &style);
+        let body = &missing[banner_len..];
+        assert_eq!(
+            body[0],
+            style.paint(Paint::Error, "x tmux: not found on PATH")
+        );
+        assert_eq!(body[1], "+ session: inside tmux");
+        assert_eq!(
+            body[2],
+            style.paint(
+                Paint::Hint,
+                "> hint: install tmux, then run `maestro doctor` again"
+            )
+        );
+        assert!(
+            body[3].starts_with("\x1b[2m> Next: install tmux"),
+            "{:?}",
+            body[3]
+        );
+        assert!(body[3].ends_with("\x1b[0m"), "{:?}", body[3]);
+
+        let broken = render(&failed(true), &style);
+        let body = &broken[banner_len..];
+        assert_eq!(
+            body[0],
+            style.paint(Paint::Error, "x tmux: `tmux -V` failed (exit status: 3)")
+        );
+        assert_eq!(body[1], "+ session: inside tmux");
+        assert_eq!(
+            body[2],
+            style.paint(
+                Paint::Hint,
+                "> hint: check that tmux works, then run `maestro doctor` again"
+            )
+        );
+        assert!(
+            body[3].starts_with("\x1b[2m> Next: run `tmux -V`"),
+            "{:?}",
+            body[3]
+        );
+        assert!(body.iter().all(|line| line.is_ascii()), "{body:?}");
     }
 }

@@ -11,3 +11,4 @@ keywords = ["agent-teams", "claude", "cli", "tmux"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }

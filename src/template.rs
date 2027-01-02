@@ -6,15 +6,18 @@ pub struct TemplateFile {
     pub contents: &'static str,
 }
 
+pub const CLAUDE_MD: &str = "CLAUDE.md";
+pub const SETTINGS: &str = ".claude/settings.local.json";
+
 /// Every file the template installs. A new file under `templates/claude-tmux/`
 /// must be listed here; `every_template_file_is_embedded` fails if it is not.
 pub const FILES: &[TemplateFile] = &[
     TemplateFile {
-        path: "CLAUDE.md",
+        path: CLAUDE_MD,
         contents: include_str!("../templates/claude-tmux/CLAUDE.md"),
     },
     TemplateFile {
-        path: ".claude/settings.local.json",
+        path: SETTINGS,
         contents: include_str!("../templates/claude-tmux/.claude/settings.local.json"),
     },
     TemplateFile {
@@ -22,6 +25,33 @@ pub const FILES: &[TemplateFile] = &[
         contents: include_str!("../templates/claude-tmux/docs/agent-teams/README.md"),
     },
 ];
+
+/// The template's `CLAUDE.md` without its top-level title, for pasting into
+/// a `CLAUDE.md` that already has its own. Has no trailing newline.
+pub fn claude_md_section() -> &'static str {
+    section_without_title(contents_of(CLAUDE_MD))
+}
+
+/// The template's `.claude/settings.local.json`, verbatim.
+pub fn settings_json() -> &'static str {
+    contents_of(SETTINGS)
+}
+
+/// From the first `## ` heading on; the whole text if there is none.
+pub fn section_without_title(contents: &str) -> &str {
+    match contents.find("\n## ") {
+        Some(start) => contents[start + 1..].trim_end(),
+        None => contents.trim_end(),
+    }
+}
+
+fn contents_of(path: &str) -> &'static str {
+    FILES
+        .iter()
+        .find(|f| f.path == path)
+        .map(|f| f.contents)
+        .expect("FILES lists CLAUDE_MD and SETTINGS; `accessors_find_their_files` checks it")
+}
 
 #[cfg(test)]
 mod tests {
@@ -66,6 +96,21 @@ mod tests {
             .unwrap_or_default();
         assert!(settings.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"));
         assert!(settings.contains("\"teammateMode\": \"tmux\""));
+    }
+
+    #[test]
+    fn accessors_find_their_files() {
+        assert!(settings_json().contains("teammateMode"));
+        let section = claude_md_section();
+        assert!(section.starts_with("## "));
+        assert!(!section.ends_with('\n'));
+        assert!(!section.lines().any(|l| l.starts_with("# ")));
+    }
+
+    #[test]
+    fn section_drops_the_title_and_trailing_newlines() {
+        assert_eq!(section_without_title("# T\n\n## S\nbody\n\n"), "## S\nbody");
+        assert_eq!(section_without_title("plain\n"), "plain");
     }
 
     #[test]

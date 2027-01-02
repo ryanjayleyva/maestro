@@ -1,28 +1,63 @@
 //! Turns install results into the text maestro prints. Does no I/O.
 
+use crate::cli::PrintTarget;
 use crate::install::{FileResult, Outcome};
-use crate::template::{self, TemplateFile};
-
-const CLAUDE_MD: &str = "CLAUDE.md";
-const SETTINGS: &str = ".claude/settings.local.json";
+use crate::style::{Glyph, Style};
+use crate::template::{self, CLAUDE_MD, SETTINGS, TemplateFile};
+use std::path::{Path, PathBuf};
 
 /// Lines to print, without trailing newlines.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Report {
     pub stdout: Vec<String>,
     pub stderr: Vec<String>,
+    /// How many `stdout` lines to print before `stderr`, so that on a shared
+    /// terminal `failed:` lines sit next to the file lines and not after the
+    /// summary. Plain output keeps its order: all of stdout, then stderr.
+    pub stdout_head: usize,
 }
 
-/// One line per file, in result order. For a skipped `CLAUDE.md` or
-/// `.claude/settings.local.json`, the snippet to add by hand follows the file lines.
-pub fn render(results: &[FileResult]) -> Report {
-    render_with(results, template::FILES)
+/// One line per file, in result order. Plain output ends with the snippets to
+/// add by hand for a skipped `CLAUDE.md` or `.claude/settings.local.json`;
+/// rich output ends with a summary and numbered next steps instead. `dir` is
+/// the `--dir` value as given, used to make the rich commands copy-pasteable.
+pub fn render(results: &[FileResult], style: &Style, dir: &Path) -> Report {
+    render_with(results, style, dir, template::FILES)
 }
 
-fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
+/// The lines `maestro print` emits: raw template text, never decorated.
+pub fn render_print(target: &PrintTarget) -> Vec<String> {
+    match target {
+        // The blank first line keeps `>> CLAUDE.md` from gluing onto the last line.
+        PrintTarget::ClaudeMd => std::iter::once("")
+            .chain(template::claude_md_section().lines())
+            .map(str::to_owned)
+            .collect(),
+        PrintTarget::Settings => template::settings_json()
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+fn render_with(
+    results: &[FileResult],
+    style: &Style,
+    dir: &Path,
+    files: &[TemplateFile],
+) -> Report {
+    if style.rich {
+        render_rich(results, style, dir)
+    } else {
+        render_plain(results, files)
+    }
+}
+
+fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
     let mut report = Report {
         stdout: Vec::new(),
         stderr: Vec::new(),
+        stdout_head: 0,
     };
     for result in results {
         match &result.outcome {
@@ -48,6 +83,7 @@ fn render_with(results: &[FileResult], files: &[TemplateFile]) -> Report {
             report.stdout.extend(snippet.lines().map(str::to_owned));
         }
     }
+    report.stdout_head = report.stdout.len();
     report
 }
 
@@ -58,10 +94,7 @@ fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<(&'static str, &
         // Drop the top-level title: the user's file already has its own.
         CLAUDE_MD => Some((
             "If it lacks this, add:",
-            match contents.find("\n## ") {
-                Some(start) => contents[start + 1..].trim_end(),
-                None => contents.trim_end(),
-            },
+            template::section_without_title(contents),
         )),
         // A whole JSON object, so pasting it would break the user's file.
         SETTINGS => Some(("If it lacks these keys, merge:", contents)),
@@ -69,9 +102,162 @@ fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<(&'static str, &
     }
 }
 
+/// What the user still has to do by hand after a run.
+#[derive(Debug, PartialEq, Eq)]
+enum NextStep {
+    AddClaudeMdSection,
+    MergeSettings,
+    FixFailures,
+    CheckTmux,
+}
+
+/// Manual steps for skipped files, then either the retry (when something
+/// failed, so tmux is not the next concern) or the tmux check.
+fn next_steps(results: &[FileResult]) -> Vec<NextStep> {
+    let skipped = |path| {
+        results
+            .iter()
+            .any(|r| r.path == path && matches!(r.outcome, Outcome::Skipped))
+    };
+    let mut steps = Vec::new();
+    if skipped(CLAUDE_MD) {
+        steps.push(NextStep::AddClaudeMdSection);
+    }
+    if skipped(SETTINGS) {
+        steps.push(NextStep::MergeSettings);
+    }
+    let failed = results
+        .iter()
+        .any(|r| matches!(r.outcome, Outcome::Failed(_)));
+    steps.push(if failed {
+        NextStep::FixFailures
+    } else {
+        NextStep::CheckTmux
+    });
+    steps
+}
+
+fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
+    let mut report = Report {
+        stdout: style.banner(),
+        stderr: Vec::new(),
+        stdout_head: 0,
+    };
+    let (mut added, mut skipped, mut failed) = (0, 0, 0);
+    for result in results {
+        match &result.outcome {
+            Outcome::Added => {
+                added += 1;
+                report.stdout.push(format!(
+                    "{} added: {}",
+                    style.glyph(Glyph::Added),
+                    result.path
+                ));
+            }
+            Outcome::Skipped => {
+                skipped += 1;
+                report.stdout.push(format!(
+                    "{} skipped (exists): {}",
+                    style.glyph(Glyph::Skipped),
+                    result.path
+                ));
+                report.stdout.push("    left unchanged".to_owned());
+            }
+            Outcome::Failed(error) => {
+                failed += 1;
+                report.stderr.push(format!(
+                    "{} failed: {}: {error}",
+                    style.glyph(Glyph::Failed),
+                    result.path
+                ));
+            }
+        }
+    }
+    report.stdout_head = report.stdout.len();
+    // The banner already ends with a blank line; do not stack a second one.
+    if report.stdout.last().is_some_and(|line| !line.is_empty()) {
+        report.stdout.push(String::new());
+    }
+    report.stdout.push(format!(
+        "Done: {added} added, {skipped} skipped, {failed} failed. Nothing was overwritten."
+    ));
+    report.stdout.push(String::new());
+
+    let steps = next_steps(results);
+    report.stdout.push(if steps.len() > 1 {
+        "Next steps (your files were left untouched)".to_owned()
+    } else {
+        "Next steps".to_owned()
+    });
+    for (number, step) in steps.iter().enumerate() {
+        report.stdout.extend(step_lines(number + 1, step, dir));
+    }
+    report
+}
+
+fn step_lines(number: usize, step: &NextStep, dir: &Path) -> Vec<String> {
+    match step {
+        NextStep::AddClaudeMdSection => vec![
+            format!("  {number}. Add the maestro section to CLAUDE.md:"),
+            format!(
+                "       maestro print claude-md >> {}",
+                shell_word(&in_dir(dir, CLAUDE_MD))
+            ),
+        ],
+        NextStep::MergeSettings => vec![
+            format!(
+                "  {number}. Merge these keys into {} (keep yours):",
+                shell_word(&in_dir(dir, SETTINGS))
+            ),
+            "       maestro print settings".to_owned(),
+        ],
+        NextStep::FixFailures => vec![
+            format!("  {number}. Fix the cause above, then re-run"),
+            "     `maestro add claude-tmux`. Existing files are never changed.".to_owned(),
+        ],
+        NextStep::CheckTmux => {
+            let text = if number == 1 {
+                "Check tmux with `maestro doctor`."
+            } else {
+                "Then check tmux with `maestro doctor`."
+            };
+            vec![format!("  {number}. {text}")]
+        }
+    }
+}
+
+/// `path` as the user types it from where they ran maestro.
+fn in_dir(dir: &Path, path: &str) -> String {
+    let joined: PathBuf = if dir == Path::new(".") {
+        PathBuf::from(path)
+    } else {
+        dir.join(path)
+    };
+    // A control character (say ESC in `--dir`) must not reach the terminal.
+    joined
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// One POSIX shell word: bare when it is plainly safe, else single-quoted.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'));
+    if plain {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::style::Style;
     use std::io;
 
     const FILES: &[TemplateFile] = &[
@@ -98,7 +284,7 @@ mod tests {
     }
 
     fn render_test(results: &[FileResult]) -> Report {
-        render_with(results, FILES)
+        render_with(results, &Style::plain(), Path::new("."), FILES)
     }
 
     #[test]
@@ -232,7 +418,12 @@ mod tests {
             path: CLAUDE_MD,
             contents: "plain\n",
         }];
-        let report = render_with(&[result(CLAUDE_MD, Outcome::Skipped)], &files);
+        let report = render_with(
+            &[result(CLAUDE_MD, Outcome::Skipped)],
+            &Style::plain(),
+            Path::new("."),
+            &files,
+        );
         assert_eq!(report.stdout.last().unwrap(), "plain");
     }
 
@@ -243,17 +434,22 @@ mod tests {
             report,
             Report {
                 stdout: vec![],
-                stderr: vec![]
+                stderr: vec![],
+                stdout_head: 0,
             }
         );
     }
 
     #[test]
     fn real_template_snippets_are_non_empty() {
-        let report = render(&[
-            result(CLAUDE_MD, Outcome::Skipped),
-            result(SETTINGS, Outcome::Skipped),
-        ]);
+        let report = render(
+            &[
+                result(CLAUDE_MD, Outcome::Skipped),
+                result(SETTINGS, Outcome::Skipped),
+            ],
+            &Style::plain(),
+            Path::new("."),
+        );
         assert!(report.stdout.iter().any(|l| l.starts_with("## ")));
         assert!(!report.stdout.iter().any(|l| l.starts_with("# ")));
         assert!(
@@ -261,6 +457,356 @@ mod tests {
                 .stdout
                 .iter()
                 .any(|l| l.contains("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"))
+        );
+    }
+
+    const RICH: Style = Style {
+        rich: true,
+        color: false,
+    };
+
+    fn rich(results: &[FileResult]) -> Report {
+        render_with(results, &RICH, Path::new("."), FILES)
+    }
+
+    fn rich_in(dir: &str, results: &[FileResult]) -> Report {
+        render_with(results, &RICH, Path::new(dir), FILES)
+    }
+
+    /// Everything after the banner, which is the only part allowed to carry ESC.
+    fn without_banner(lines: &[String]) -> &[String] {
+        let banner = RICH.banner().len();
+        &lines[banner..]
+    }
+
+    #[test]
+    fn plain_render_is_the_legacy_output() {
+        let report = render_test(&[
+            result(CLAUDE_MD, Outcome::Skipped),
+            result("docs/x.md", Outcome::Added),
+            failed(SETTINGS),
+        ]);
+        assert_eq!(
+            report,
+            Report {
+                stdout: vec![
+                    "skipped (exists): CLAUDE.md".into(),
+                    "added: docs/x.md".into(),
+                    "".into(),
+                    "CLAUDE.md exists and was left unchanged. If it lacks this, add:".into(),
+                    "".into(),
+                    "## Section".into(),
+                    "body".into(),
+                ],
+                stderr: vec!["failed: .claude/settings.local.json: boom".into()],
+                stdout_head: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn rich_keeps_the_stable_substrings() {
+        let report = rich(&[
+            result("a", Outcome::Added),
+            result("b", Outcome::Skipped),
+            failed("c"),
+        ]);
+        let has = |lines: &[String], text: &str| lines.iter().any(|l| l.contains(text));
+        assert!(has(&report.stdout, "added: a"));
+        assert!(has(&report.stdout, "skipped (exists): b"));
+        assert!(has(&report.stderr, "failed: c: boom"));
+        assert!(!has(&report.stdout, "failed:"));
+        assert!(!has(&report.stderr, "added"));
+    }
+
+    #[test]
+    fn rich_file_lines_start_with_their_glyph() {
+        let report = rich(&[
+            result("a", Outcome::Added),
+            result("b", Outcome::Skipped),
+            failed("c"),
+        ]);
+        let body = without_banner(&report.stdout);
+        assert_eq!(body[0], format!("{} added: a", RICH.glyph(Glyph::Added)));
+        assert_eq!(
+            body[1],
+            format!("{} skipped (exists): b", RICH.glyph(Glyph::Skipped))
+        );
+        assert_eq!(
+            report.stderr,
+            [format!("{} failed: c: boom", RICH.glyph(Glyph::Failed))]
+        );
+    }
+
+    #[test]
+    fn rich_summary_counts_each_outcome() {
+        let cases: [(Vec<FileResult>, &str); 3] = [
+            (
+                vec![],
+                "Done: 0 added, 0 skipped, 0 failed. Nothing was overwritten.",
+            ),
+            (
+                vec![result("a", Outcome::Skipped), result("b", Outcome::Skipped)],
+                "Done: 0 added, 2 skipped, 0 failed. Nothing was overwritten.",
+            ),
+            (
+                vec![result("a", Outcome::Added), failed("b"), failed("c")],
+                "Done: 1 added, 0 skipped, 2 failed. Nothing was overwritten.",
+            ),
+        ];
+        for (results, summary) in cases {
+            let report = rich(&results);
+            assert!(report.stdout.iter().any(|l| l == summary), "{summary}");
+        }
+    }
+
+    #[test]
+    fn rich_next_steps_only_for_skipped_claude_md_and_settings() {
+        let untouched = "Next steps (your files were left untouched)";
+        let none = rich(&[
+            result(CLAUDE_MD, Outcome::Added),
+            result(SETTINGS, Outcome::Added),
+            result("docs/x.md", Outcome::Skipped),
+            failed("y"),
+        ]);
+        assert!(none.stdout.iter().any(|l| l == "Next steps"));
+        assert!(!none.stdout.iter().any(|l| l.contains("maestro print")));
+
+        let md = rich(&[result(CLAUDE_MD, Outcome::Skipped)]);
+        assert!(md.stdout.iter().any(|l| l == untouched));
+        assert!(
+            md.stdout
+                .iter()
+                .any(|l| l.ends_with("claude-md >> CLAUDE.md"))
+        );
+        assert!(!md.stdout.iter().any(|l| l.contains("print settings")));
+
+        let settings = rich(&[result(SETTINGS, Outcome::Skipped)]);
+        assert!(settings.stdout.iter().any(|l| l == untouched));
+        assert!(
+            settings
+                .stdout
+                .iter()
+                .any(|l| l.trim() == "maestro print settings")
+        );
+        assert!(!settings.stdout.iter().any(|l| l.contains("claude-md")));
+    }
+
+    #[test]
+    fn rich_next_steps_are_numbered_and_end_with_the_tmux_check() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Skipped),
+            result(SETTINGS, Outcome::Skipped),
+        ]);
+        let start = report
+            .stdout
+            .iter()
+            .position(|l| l.starts_with("Next steps"))
+            .unwrap();
+        assert_eq!(
+            report.stdout[start..],
+            [
+                "Next steps (your files were left untouched)",
+                "  1. Add the maestro section to CLAUDE.md:",
+                "       maestro print claude-md >> CLAUDE.md",
+                "  2. Merge these keys into .claude/settings.local.json (keep yours):",
+                "       maestro print settings",
+                "  3. Then check tmux with `maestro doctor`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_never_dumps_the_snippets() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Skipped),
+            result(SETTINGS, Outcome::Skipped),
+        ]);
+        assert!(!report.stdout.iter().any(|l| l.contains("## Section")));
+        assert!(!report.stdout.iter().any(|l| l == "{"));
+    }
+
+    #[test]
+    fn rich_failures_go_to_stderr_only_and_still_count() {
+        let report = rich(&[failed("c")]);
+        assert_eq!(report.stderr.len(), 1);
+        assert!(!report.stdout.iter().any(|l| l.contains("boom")));
+        assert!(report.stdout.iter().any(|l| l.contains("1 failed")));
+    }
+
+    #[test]
+    fn rich_all_failed_has_a_single_blank_line_after_the_banner() {
+        let report = rich(&[failed("a"), failed("b")]);
+        let body = without_banner(&report.stdout);
+        assert!(body[0].starts_with("Done:"), "{body:?}");
+        let banner = RICH.banner();
+        assert_eq!(banner.last().map(String::as_str), Some(""));
+        assert_ne!(report.stdout[banner.len() - 2], "");
+    }
+
+    #[test]
+    fn rich_stdout_head_stops_before_the_summary_blank_line() {
+        let report = rich(&[result("a", Outcome::Added), failed("b")]);
+        let (head, tail) = report.stdout.split_at(report.stdout_head);
+        assert!(head.last().is_some_and(|l| l == "+ added: a"));
+        assert!(tail[0].is_empty() && tail[1].starts_with("Done:"));
+    }
+
+    #[test]
+    fn plain_stdout_head_covers_all_of_stdout() {
+        let report = render_test(&[result("a", Outcome::Added), failed("b")]);
+        assert_eq!(report.stdout_head, report.stdout.len());
+    }
+
+    #[test]
+    fn rich_has_no_escape_outside_the_banner() {
+        let style = Style {
+            rich: true,
+            color: true,
+        };
+        let report = render_with(
+            &[
+                result(CLAUDE_MD, Outcome::Skipped),
+                result("a", Outcome::Added),
+                failed("c"),
+            ],
+            &style,
+            Path::new("."),
+            FILES,
+        );
+        let banner = style.banner().len();
+        assert!(report.stdout[banner..].iter().all(|l| !l.contains('\x1b')));
+        assert!(report.stderr.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn rich_output_starts_with_the_banner_and_plain_has_none() {
+        let report = rich(&[]);
+        assert_eq!(report.stdout[..RICH.banner().len()], RICH.banner()[..]);
+        assert!(render_test(&[]).stdout.is_empty());
+    }
+
+    #[test]
+    fn rich_prose_fits_in_72_columns() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Skipped),
+            result(SETTINGS, Outcome::Skipped),
+            result("docs/x.md", Outcome::Added),
+        ]);
+        for line in &report.stdout {
+            assert!(line.len() <= 72, "{line:?} is {} columns", line.len());
+        }
+    }
+
+    #[test]
+    fn rich_commands_carry_the_dir_and_quote_it_only_when_needed() {
+        let cases = [
+            (
+                "proj",
+                "claude-md >> proj/CLAUDE.md",
+                "into proj/.claude/settings.local.json",
+            ),
+            (
+                "/a/b-c_d.e",
+                "claude-md >> /a/b-c_d.e/CLAUDE.md",
+                "into /a/b-c_d.e/.claude",
+            ),
+            (
+                "my proj",
+                "claude-md >> 'my proj/CLAUDE.md'",
+                "into 'my proj/.claude/settings.local.json'",
+            ),
+            (
+                "it's",
+                "claude-md >> 'it'\\''s/CLAUDE.md'",
+                "into 'it'\\''s/.claude",
+            ),
+        ];
+        for (dir, command, prose) in cases {
+            let report = rich_in(
+                dir,
+                &[
+                    result(CLAUDE_MD, Outcome::Skipped),
+                    result(SETTINGS, Outcome::Skipped),
+                ],
+            );
+            let has = |text: &str| report.stdout.iter().any(|l| l.contains(text));
+            assert!(has(command), "{dir}: {command}");
+            assert!(has(prose), "{dir}: {prose}");
+        }
+    }
+
+    #[test]
+    fn dot_dir_adds_no_prefix_and_escape_in_dir_is_neutralised() {
+        let report = rich_in(".", &[result(CLAUDE_MD, Outcome::Skipped)]);
+        assert!(report.stdout.iter().any(|l| l.ends_with(">> CLAUDE.md")));
+        let report = rich_in("a\x1b[31mb", &[result(CLAUDE_MD, Outcome::Skipped)]);
+        assert!(report.stdout.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn print_claude_md_is_a_blank_line_then_the_untitled_section() {
+        let lines = render_print(&PrintTarget::ClaudeMd);
+        assert_eq!(lines[0], "");
+        assert!(lines[1].starts_with("## "));
+        assert_eq!(lines[1..].join("\n"), template::claude_md_section());
+        assert!(lines.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn print_settings_is_the_template_file_verbatim() {
+        let lines = render_print(&PrintTarget::Settings);
+        assert_eq!(format!("{}\n", lines.join("\n")), template::settings_json());
+    }
+
+    #[test]
+    fn every_template_file_renders_in_both_styles() {
+        for file in template::FILES {
+            for style in [Style::plain(), RICH] {
+                let report = render_with(
+                    &[result(file.path, Outcome::Skipped)],
+                    &style,
+                    Path::new("."),
+                    template::FILES,
+                );
+                let line = format!("skipped (exists): {}", file.path);
+                assert!(
+                    report.stdout.iter().any(|l| l.contains(&line)),
+                    "{}",
+                    file.path
+                );
+                assert!(report.stderr.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn rich_failure_replaces_the_tmux_step_with_a_retry() {
+        let report = rich(&[result(SETTINGS, Outcome::Skipped), failed("c")]);
+        let text = report.stdout.join("\n");
+        assert!(
+            text.contains("  2. Fix the cause above, then re-run\n"),
+            "{text}"
+        );
+        assert!(text.contains("`maestro add claude-tmux`. Existing files are never changed."));
+        assert!(!text.contains("check tmux"));
+        assert!(!text.contains("Check tmux"));
+    }
+
+    #[test]
+    fn rich_lone_tmux_step_has_no_then() {
+        let report = rich(&[result("a", Outcome::Added)]);
+        assert!(
+            report
+                .stdout
+                .iter()
+                .any(|l| l == "  1. Check tmux with `maestro doctor`.")
+        );
+        let both = rich(&[result(CLAUDE_MD, Outcome::Skipped)]);
+        assert!(
+            both.stdout
+                .iter()
+                .any(|l| l == "  2. Then check tmux with `maestro doctor`.")
         );
     }
 }

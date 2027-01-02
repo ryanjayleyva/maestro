@@ -3,41 +3,86 @@ mod doctor;
 mod error;
 mod install;
 mod report;
+mod style;
 mod template;
 
-use cli::{Command, Template};
+use cli::{ColorChoice, Command, Parsed, PrintTarget, Template};
 use error::Error;
 use install::Outcome;
-use std::ffi::OsString;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use style::{Glyph, Style};
+
+/// What the process environment says about the terminal. This is the only
+/// place the environment and terminals are read; everything else is pure.
+struct Terminal {
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    no_color: bool,
+    no_ansi: bool,
+}
+
+impl Terminal {
+    fn read() -> Terminal {
+        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let term_is_dumb = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
+        // Legacy Windows consoles do not render escape codes; Windows Terminal sets WT_SESSION.
+        let legacy_windows = cfg!(windows) && std::env::var_os("WT_SESSION").is_none();
+        Terminal {
+            stdout_is_tty: io::stdout().is_terminal(),
+            stderr_is_tty: io::stderr().is_terminal(),
+            no_color,
+            no_ansi: term_is_dumb || legacy_windows,
+        }
+    }
+
+    fn stdout_style(&self, choice: ColorChoice) -> Style {
+        Style::detect(choice, self.stdout_is_tty, self.no_color, self.no_ansi)
+    }
+
+    fn stderr_style(&self, choice: ColorChoice) -> Style {
+        Style::detect(choice, self.stderr_is_tty, self.no_color, self.no_ansi)
+    }
+}
 
 fn main() -> ExitCode {
-    match run(std::env::args_os().skip(1)) {
+    let terminal = Terminal::read();
+    let parsed = cli::parse(std::env::args_os().skip(1));
+    // A usage error has no `--color` to honor, so its message follows the terminal.
+    let choice = parsed.as_ref().map_or(ColorChoice::Auto, |p| p.color);
+    match parsed.and_then(|parsed| run(parsed, &terminal)) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("maestro: {error}");
+            let style = terminal.stderr_style(choice);
+            // Best effort: there is nowhere left to report a failure to write this.
+            let _ = emit(&mut io::stderr().lock(), &error_lines(&error, &style));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run<I: IntoIterator<Item = OsString>>(args: I) -> Result<ExitCode, Error> {
-    match cli::parse(args)? {
-        Command::Add { template, dir } => add(&template, &dir),
-        Command::Doctor => Ok(doctor()),
+fn run(parsed: Parsed, terminal: &Terminal) -> Result<ExitCode, Error> {
+    let stdout_style = terminal.stdout_style(parsed.color);
+    match parsed.command {
+        Command::Add { template, dir } => add(&template, &dir, &stdout_style),
+        Command::Doctor => Ok(doctor(&stdout_style)),
+        Command::Print { target } => Ok(print(&target)),
     }
 }
 
-fn add(template: &Template, dir: &Path) -> Result<ExitCode, Error> {
+fn add(template: &Template, dir: &Path, style: &Style) -> Result<ExitCode, Error> {
     let results = match template {
         Template::ClaudeTmux => install::install(dir)?,
     };
 
-    let report = report::render(&results);
-    let mut output_failed = emit(&mut io::stdout().lock(), &report.stdout);
+    // One render covers both streams, so `failed:` lines on stderr follow the
+    // stdout style; the banner only ever lands in the stdout half.
+    let report = report::render(&results, style, dir);
+    let (head, tail) = report.stdout.split_at(report.stdout_head);
+    let mut output_failed = emit(&mut io::stdout().lock(), head);
     output_failed |= emit(&mut io::stderr().lock(), &report.stderr);
+    output_failed |= emit(&mut io::stdout().lock(), tail);
 
     let failed = output_failed
         || results
@@ -46,11 +91,17 @@ fn add(template: &Template, dir: &Path) -> Result<ExitCode, Error> {
     Ok(exit_code(failed))
 }
 
-fn doctor() -> ExitCode {
+fn doctor(style: &Style) -> ExitCode {
     let findings = doctor::check();
     // The report goes to stdout even when unhealthy: it is doctor's normal output.
-    let output_failed = emit(&mut io::stdout().lock(), &doctor::render(&findings));
+    let output_failed = emit(&mut io::stdout().lock(), &doctor::render(&findings, style));
     exit_code(output_failed || !findings.is_healthy())
+}
+
+/// Only the raw template text, never decorated, so `>>` into a file is safe.
+fn print(target: &PrintTarget) -> ExitCode {
+    let output_failed = emit(&mut io::stdout().lock(), &report::render_print(target));
+    exit_code(output_failed)
 }
 
 fn exit_code(failed: bool) -> ExitCode {
@@ -58,6 +109,36 @@ fn exit_code(failed: bool) -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Plain: exactly `maestro: <message>`. Rich: a glyph and, where a next step is
+/// known, a hint line. Layout only; error text is never colored.
+fn error_lines(error: &Error, style: &Style) -> Vec<String> {
+    if !style.rich {
+        return vec![format!("maestro: {error}")];
+    }
+    let mut lines = vec![format!("{} maestro: {error}", style.glyph(Glyph::Failed))];
+    if let Some(hint) = hint(error) {
+        lines.push(format!("{} hint: {hint}", style.glyph(Glyph::Next)));
+    }
+    lines
+}
+
+fn hint(error: &Error) -> Option<String> {
+    match error {
+        // The usage text is already part of the message.
+        Error::Usage(_) => None,
+        Error::TargetNotFound(_) => {
+            Some("create the directory first, or pass an existing one with --dir <path>".to_owned())
+        }
+        Error::TargetNotDirectory(_) => {
+            Some("--dir must point to your project folder, not a file".to_owned())
+        }
+        Error::Io { path, .. } => Some(format!(
+            "check that you can read and write {}",
+            path.display()
+        )),
     }
 }
 
@@ -79,6 +160,90 @@ fn emit(out: &mut impl Write, lines: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    const RICH: Style = Style {
+        rich: true,
+        color: false,
+    };
+
+    fn terminal(stdout_is_tty: bool, no_color: bool) -> Terminal {
+        Terminal {
+            stdout_is_tty,
+            stderr_is_tty: false,
+            no_color,
+            no_ansi: false,
+        }
+    }
+
+    #[test]
+    fn plain_errors_are_exactly_the_legacy_line() {
+        let error = Error::TargetNotFound(PathBuf::from("/nope"));
+        assert_eq!(
+            error_lines(&error, &Style::plain()),
+            ["maestro: target directory not found: /nope"]
+        );
+    }
+
+    #[test]
+    fn rich_errors_get_a_glyph_and_a_hint_without_ansi() {
+        let error = Error::TargetNotFound(PathBuf::from("/nope"));
+        let lines = error_lines(&error, &RICH);
+        assert_eq!(lines[0], "x maestro: target directory not found: /nope");
+        assert!(lines[1].starts_with("> hint: create the directory first"));
+        assert!(lines.iter().all(|line| !line.contains('\x1b')));
+    }
+
+    #[test]
+    fn rich_errors_with_color_still_carry_no_ansi() {
+        let style = Style {
+            rich: true,
+            color: true,
+        };
+        let error = Error::TargetNotDirectory(PathBuf::from("f"));
+        assert!(
+            error_lines(&error, &style)
+                .iter()
+                .all(|line| !line.contains('\x1b'))
+        );
+    }
+
+    #[test]
+    fn io_hint_names_the_path_and_usage_has_none() {
+        let io_error = Error::Io {
+            path: PathBuf::from("/p"),
+            source: io::Error::from(ErrorKind::PermissionDenied),
+        };
+        assert_eq!(
+            hint(&io_error).as_deref(),
+            Some("check that you can read and write /p")
+        );
+        assert!(hint(&Error::Usage("x".to_owned())).is_none());
+        assert_eq!(error_lines(&Error::Usage("x".to_owned()), &RICH).len(), 1);
+    }
+
+    #[test]
+    fn each_stream_gets_its_own_style() {
+        let terminal = Terminal {
+            stdout_is_tty: true,
+            stderr_is_tty: false,
+            no_color: false,
+            no_ansi: false,
+        };
+        assert!(terminal.stdout_style(ColorChoice::Auto).rich);
+        assert_eq!(terminal.stderr_style(ColorChoice::Auto), Style::plain());
+        assert!(terminal.stderr_style(ColorChoice::Always).color);
+    }
+
+    #[test]
+    fn no_color_keeps_the_layout_and_never_forces_plain() {
+        let style = terminal(true, true).stdout_style(ColorChoice::Auto);
+        assert!(style.rich && !style.color);
+        assert_eq!(
+            terminal(true, true).stdout_style(ColorChoice::Never),
+            Style::plain()
+        );
+    }
 
     struct FailWith(ErrorKind);
 

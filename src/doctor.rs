@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::process::Command;
 
+use crate::style::{Glyph, Style};
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tmux {
     /// `tmux -V` ran; `version` is its sanitized first line (may be empty).
@@ -72,28 +74,96 @@ fn inside_session(tmux_var: Option<&OsStr>) -> bool {
     tmux_var.is_some_and(|value| !value.is_empty())
 }
 
-/// Lines to print, without trailing newlines.
-pub fn render(findings: &Findings) -> Vec<String> {
-    let mut lines = Vec::new();
-    match &findings.tmux {
-        Tmux::Found { version } if version.is_empty() => lines.push("tmux: found".to_owned()),
-        Tmux::Found { version } => lines.push(format!("tmux: found ({version})")),
-        Tmux::NotFound => lines.push("tmux: not found on PATH".to_owned()),
-        Tmux::Failed(reason) => lines.push(format!("tmux: {reason}")),
+/// Lines to print, without trailing newlines. Plain output is the stable,
+/// script-readable form; rich output adds a banner, glyphs and `Next:` lines.
+pub fn render(findings: &Findings, style: &Style) -> Vec<String> {
+    if !style.rich {
+        return plain_lines(findings);
     }
-    lines.push(if findings.inside_session {
-        "session: inside tmux".to_owned()
+    let mut lines = style.banner();
+    lines.extend(rich_lines(findings, style));
+    lines
+}
+
+fn tmux_line(tmux: &Tmux) -> String {
+    match tmux {
+        Tmux::Found { version } if version.is_empty() => "tmux: found".to_owned(),
+        Tmux::Found { version } => format!("tmux: found ({version})"),
+        Tmux::NotFound => "tmux: not found on PATH".to_owned(),
+        Tmux::Failed(reason) => format!("tmux: {reason}"),
+    }
+}
+
+fn session_line(inside_session: bool) -> &'static str {
+    if inside_session {
+        "session: inside tmux"
     } else {
-        "session: not inside tmux".to_owned()
-    });
-    match findings.tmux {
-        Tmux::Found { .. } => {}
-        Tmux::NotFound => {
-            lines.push("hint: install tmux, then run `maestro doctor` again".to_owned());
+        "session: not inside tmux"
+    }
+}
+
+fn hint_line(tmux: &Tmux) -> Option<&'static str> {
+    match tmux {
+        Tmux::Found { .. } => None,
+        Tmux::NotFound => Some("hint: install tmux, then run `maestro doctor` again"),
+        Tmux::Failed(_) => Some("hint: check that tmux works, then run `maestro doctor` again"),
+    }
+}
+
+/// The single most useful next action, or `None` when nothing is left to do.
+fn next_line(findings: &Findings) -> Option<&'static str> {
+    match &findings.tmux {
+        Tmux::NotFound => Some(
+            "Next: install tmux (macOS: brew install tmux; Debian/Ubuntu: sudo apt install tmux), then run `maestro doctor` again.",
+        ),
+        Tmux::Failed(_) => Some(
+            "Next: run `tmux -V` yourself to see the error, fix it, then run `maestro doctor` again.",
+        ),
+        Tmux::Found { .. } if !findings.inside_session => {
+            Some("Next: run `tmux new -s work`, then start `claude` there.")
         }
-        Tmux::Failed(_) => {
-            lines.push("hint: check that tmux works, then run `maestro doctor` again".to_owned());
+        Tmux::Found { .. } => None,
+    }
+}
+
+fn plain_lines(findings: &Findings) -> Vec<String> {
+    let mut lines = vec![
+        tmux_line(&findings.tmux),
+        session_line(findings.inside_session).to_owned(),
+    ];
+    lines.extend(hint_line(&findings.tmux).map(str::to_owned));
+    lines
+}
+
+fn rich_lines(findings: &Findings, style: &Style) -> Vec<String> {
+    let tmux_glyph = if findings.is_healthy() {
+        Glyph::Ok
+    } else {
+        Glyph::Failed
+    };
+    let session_glyph = if findings.inside_session {
+        Glyph::Ok
+    } else {
+        Glyph::Skipped
+    };
+    let mut lines = vec![
+        format!("{} {}", style.glyph(tmux_glyph), tmux_line(&findings.tmux)),
+        format!(
+            "{} {}",
+            style.glyph(session_glyph),
+            session_line(findings.inside_session)
+        ),
+    ];
+    let next = style.glyph(Glyph::Next);
+    if let Some(hint) = hint_line(&findings.tmux) {
+        lines.push(format!("{next} {hint}"));
+    }
+    if let Some(step) = next_line(findings) {
+        // A healthy run has only this line, so it is set apart from the findings.
+        if findings.is_healthy() {
+            lines.push(String::new());
         }
+        lines.push(format!("{next} {step}"));
     }
     lines
 }
@@ -101,6 +171,17 @@ pub fn render(findings: &Findings) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_plain(findings: &Findings) -> Vec<String> {
+        render(findings, &Style::plain())
+    }
+
+    fn rich() -> Style {
+        Style {
+            rich: true,
+            color: false,
+        }
+    }
 
     fn found(version: &str, inside_session: bool) -> Findings {
         Findings {
@@ -127,7 +208,7 @@ mod tests {
     #[test]
     fn tmux_found_outside_a_session() {
         assert_eq!(
-            render(&found("tmux 3.4", false)),
+            render_plain(&found("tmux 3.4", false)),
             ["tmux: found (tmux 3.4)", "session: not inside tmux"]
         );
     }
@@ -135,14 +216,14 @@ mod tests {
     #[test]
     fn tmux_found_inside_a_session() {
         assert_eq!(
-            render(&found("tmux 3.4", true)),
+            render_plain(&found("tmux 3.4", true)),
             ["tmux: found (tmux 3.4)", "session: inside tmux"]
         );
     }
 
     #[test]
     fn tmux_found_without_a_version() {
-        assert_eq!(render(&found("", false))[0], "tmux: found");
+        assert_eq!(render_plain(&found("", false))[0], "tmux: found");
     }
 
     #[test]
@@ -151,7 +232,7 @@ mod tests {
             tmux: Tmux::NotFound,
             inside_session: false,
         };
-        let lines = render(&findings);
+        let lines = render_plain(&findings);
         assert_eq!(lines[0], "tmux: not found on PATH");
         assert!(lines.last().unwrap().starts_with("hint: install tmux"));
     }
@@ -163,7 +244,7 @@ mod tests {
             inside_session: false,
         };
         assert_eq!(
-            render(&findings)[0],
+            render_plain(&findings)[0],
             "tmux: cannot run tmux: permission denied"
         );
     }
@@ -174,7 +255,7 @@ mod tests {
             tmux: Tmux::Failed("cannot run tmux: permission denied".to_owned()),
             inside_session: false,
         };
-        let lines = render(&findings);
+        let lines = render_plain(&findings);
         assert!(lines.last().unwrap().starts_with("hint:"));
         assert!(!lines.join("\n").contains("install"), "{lines:?}");
     }
@@ -216,5 +297,131 @@ mod tests {
             inside_session: true,
         };
         assert!(!failed.is_healthy());
+    }
+
+    fn not_found(inside_session: bool) -> Findings {
+        Findings {
+            tmux: Tmux::NotFound,
+            inside_session,
+        }
+    }
+
+    fn failed(inside_session: bool) -> Findings {
+        Findings {
+            tmux: Tmux::Failed("`tmux -V` failed (exit status: 3)".to_owned()),
+            inside_session,
+        }
+    }
+
+    /// Rich lines without the banner.
+    fn rich_body(findings: &Findings) -> Vec<String> {
+        let style = rich();
+        let lines = render(findings, &style);
+        let banner = style.banner();
+        assert!(!banner.is_empty(), "rich output starts with a banner");
+        assert_eq!(lines[..banner.len()], banner[..]);
+        lines[banner.len()..].to_vec()
+    }
+
+    #[test]
+    fn plain_has_no_banner_and_no_next_lines() {
+        let lines = render_plain(&not_found(false));
+        assert_eq!(
+            lines,
+            [
+                "tmux: not found on PATH",
+                "session: not inside tmux",
+                "hint: install tmux, then run `maestro doctor` again"
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_healthy_outside_a_session_suggests_starting_tmux() {
+        assert_eq!(
+            rich_body(&found("tmux 3.4", false)),
+            [
+                "+ tmux: found (tmux 3.4)",
+                "- session: not inside tmux",
+                "",
+                "> Next: run `tmux new -s work`, then start `claude` there."
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_healthy_inside_a_session_has_no_next_line() {
+        let body = rich_body(&found("tmux 3.4", true));
+        assert_eq!(body, ["+ tmux: found (tmux 3.4)", "+ session: inside tmux"]);
+    }
+
+    #[test]
+    fn rich_missing_tmux_keeps_prefixes_and_suggests_installing() {
+        let body = rich_body(&not_found(false));
+        assert_eq!(body[0], "x tmux: not found on PATH");
+        assert_eq!(body[1], "- session: not inside tmux");
+        assert_eq!(
+            body[2],
+            "> hint: install tmux, then run `maestro doctor` again"
+        );
+        assert!(body[3].starts_with("> Next: install tmux"), "{body:?}");
+        assert_eq!(body.len(), 4);
+    }
+
+    #[test]
+    fn rich_install_wording_is_only_for_a_missing_tmux() {
+        for findings in [
+            found("tmux 3.4", false),
+            found("tmux 3.4", true),
+            failed(false),
+        ] {
+            let body = rich_body(&findings).join("\n");
+            assert!(!body.contains("install"), "{body}");
+        }
+    }
+
+    #[test]
+    fn rich_broken_tmux_points_at_running_tmux_directly() {
+        let body = rich_body(&failed(true));
+        assert!(
+            body[0].starts_with("x tmux: `tmux -V` failed ("),
+            "{body:?}"
+        );
+        assert!(
+            body[2].starts_with("> hint: check that tmux works"),
+            "{body:?}"
+        );
+        assert!(body[3].starts_with("> Next: run `tmux -V`"), "{body:?}");
+    }
+
+    #[test]
+    fn rich_lines_keep_the_plain_substrings() {
+        for findings in [
+            found("tmux 3.4", false),
+            found("tmux 3.4", true),
+            not_found(false),
+            failed(false),
+        ] {
+            let body = rich_body(&findings);
+            for plain in render_plain(&findings) {
+                assert!(body.iter().any(|line| line.contains(&plain)), "{plain}");
+            }
+        }
+    }
+
+    #[test]
+    fn rich_output_has_no_escape_outside_the_banner() {
+        let style = Style {
+            rich: true,
+            color: true,
+        };
+        let banner_len = style.banner().len();
+        for findings in [found("tmux 3.4", false), not_found(true), failed(false)] {
+            let lines = render(&findings, &style);
+            for line in &lines[banner_len..] {
+                assert!(!line.contains('\x1b'), "{line:?}");
+                assert!(line.is_ascii(), "{line:?}");
+            }
+        }
     }
 }

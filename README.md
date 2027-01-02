@@ -76,7 +76,7 @@ added: docs/agent-teams/README.md
     [Detection](#detection)) or tells you what to append (see
     [Print the manual steps](#print-the-manual-steps)).
   - `.claude/settings.local.json`: never touched. Every run shows the manual step
-    (merge the two keys by hand; `maestro print settings`), because maestro does
+    (merge the two keys by hand; `maestro print claude-tmux .claude/settings.local.json`), because maestro does
     not parse it and will not guess that it is configured.
   - `docs/agent-teams/README.md`: left alone. If it is someone else's document,
     the `CLAUDE.md` pointer leads to it.
@@ -138,7 +138,7 @@ Output lines (stable, see [Scripting](#scripting)): `appended: <path>`,
   `--merge` keep the old long section and the old docs README. They stay valid
   and are still detected as configured, because the heading is unchanged. maestro
   never rewrites them. To slim an old section, replace the body under the heading
-  with the pointer text (`maestro print claude-md` shows it). It is optional.
+  with the pointer text (`maestro print claude-tmux CLAUDE.md` shows it). It is optional.
 - If you want the reference always loaded, add `@docs/agent-teams/README.md` to
   `CLAUDE.md` yourself; it then costs about 1,200 tokens every session.
 
@@ -149,22 +149,25 @@ alone. `maestro print` writes the text you need to stdout, with no banner,
 glyphs, or color, so it is safe to redirect:
 
 ```
-maestro print claude-md >> CLAUDE.md
-maestro print settings
+maestro print claude-tmux CLAUDE.md >> CLAUDE.md
+maestro print claude-tmux .claude/settings.local.json
 ```
 
-- `print claude-md` starts with a blank line, then the `## Multi-agent ...`
-  section, so appending with `>>` keeps your existing last line intact.
-- `print settings` prints the template JSON. Merge its keys into your existing
-  `.claude/settings.local.json` by hand (don't append it with `>>`; that would
-  make invalid JSON).
-- `print` takes no `--dir`. An unknown or missing target is a usage error
-  (exit 1).
+- `maestro print <template> <file>` prints one file of a template. An unknown
+  template or file is a usage error (exit 1), and the error lists the files.
+- For the template's `CLAUDE.md` it prints the section, not the whole file: a
+  blank line, then the `## Multi-agent ...` section, so appending with `>>`
+  keeps your existing last line intact.
+- Every other file prints verbatim. For `.claude/settings.local.json` that is
+  the template JSON: merge its keys into your existing file by hand (don't
+  append it with `>>`; that would make invalid JSON).
+- `print` takes no `--dir`.
 
 > [!TIP]
 > **For AI agents.** When maestro reports manual steps (`skipped (exists)` with
-> a snippet or `manual:`), do not guess. Run `maestro print claude-md` and
-> `maestro print settings`, then merge by hand: append the section to
+> a snippet or `manual:`), do not guess. Run
+> `maestro print claude-tmux CLAUDE.md` and
+> `maestro print claude-tmux .claude/settings.local.json`, then merge by hand: append the section to
 > `CLAUDE.md` (keep existing text), and insert only the missing keys into
 > `.claude/settings.local.json` (never overwrite existing values; `env` is an
 > object). Exit code 0

@@ -5,30 +5,21 @@ use std::fmt::Display;
 use std::path::PathBuf;
 
 use crate::error::Error;
+use crate::template::{self, Template, TemplateFile};
 
-const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>] [--merge] [--color auto|always|never]\n       maestro doctor [--color auto|always|never]\n       maestro print claude-md|settings";
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Template {
-    ClaudeTmux,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum PrintTarget {
-    ClaudeMd,
-    Settings,
-}
+const COLOR_USAGE: &str = "[--color auto|always|never]";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Add {
-        template: Template,
+        template: &'static Template,
         dir: PathBuf,
         merge: bool,
     },
     Doctor,
     Print {
-        target: PrintTarget,
+        template: &'static Template,
+        file: &'static TemplateFile,
     },
 }
 
@@ -104,76 +95,92 @@ fn parse_command(
     dir: Option<PathBuf>,
     merge: bool,
 ) -> Result<Command, Error> {
-    let mut positional = positional.into_iter();
-    let command = positional.next().ok_or_else(|| usage("missing command"))?;
-    if command == "doctor" || command == "print" {
-        if dir.is_some() {
-            return Err(usage("--dir is only valid with add"));
+    let mut words = positional.into_iter();
+    let name = words.next().ok_or_else(|| usage("missing command"))?;
+    let command = match name.to_str() {
+        Some("add") => Command::Add {
+            template: parse_template(words.next())?,
+            dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+            merge,
+        },
+        Some("doctor") => {
+            reject_add_flags(&dir, merge)?;
+            Command::Doctor
         }
-        if merge {
-            return Err(usage("--merge is only valid with add"));
+        Some("print") => {
+            reject_add_flags(&dir, merge)?;
+            let template = parse_template(words.next())?;
+            Command::Print {
+                template,
+                file: parse_file(template, words.next())?,
+            }
         }
-        if command == "doctor" {
-            return match positional.next() {
-                Some(extra) => Err(unexpected(&extra)),
-                None => Ok(Command::Doctor),
-            };
-        }
-        let target = positional
-            .next()
-            .ok_or_else(|| usage("missing print target"))?;
-        let target = if target == "claude-md" {
-            PrintTarget::ClaudeMd
-        } else if target == "settings" {
-            PrintTarget::Settings
-        } else {
+        _ => {
             return Err(usage(format_args!(
-                "unknown print target: {}",
-                target.to_string_lossy()
+                "unknown command: {}",
+                name.to_string_lossy()
             )));
-        };
-        return match positional.next() {
-            Some(extra) => Err(unexpected(&extra)),
-            None => Ok(Command::Print { target }),
-        };
-    }
-    if command != "add" {
-        return Err(usage(format_args!(
-            "unknown command: {}",
-            command.to_string_lossy()
-        )));
-    }
-    let name = positional
-        .next()
-        .ok_or_else(|| usage("missing template name"))?;
-    let template = if name == "claude-tmux" {
-        Template::ClaudeTmux
-    } else {
-        return Err(usage(format_args!(
-            "unknown template: {}",
-            name.to_string_lossy()
-        )));
+        }
     };
-    if let Some(extra) = positional.next() {
-        return Err(unexpected(&extra));
+    match words.next() {
+        Some(extra) => Err(usage(format_args!(
+            "unexpected argument: {}",
+            extra.to_string_lossy()
+        ))),
+        None => Ok(command),
     }
-
-    Ok(Command::Add {
-        template,
-        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
-        merge,
-    })
 }
 
-fn unexpected(arg: &OsStr) -> Error {
-    usage(format_args!(
-        "unexpected argument: {}",
-        arg.to_string_lossy()
-    ))
+fn reject_add_flags(dir: &Option<PathBuf>, merge: bool) -> Result<(), Error> {
+    if dir.is_some() {
+        return Err(usage("--dir is only valid with add"));
+    }
+    if merge {
+        return Err(usage("--merge is only valid with add"));
+    }
+    Ok(())
+}
+
+fn parse_template(name: Option<OsString>) -> Result<&'static Template, Error> {
+    let name = name.ok_or_else(|| usage("missing template name"))?;
+    name.to_str()
+        .and_then(template::find)
+        .ok_or_else(|| usage(format_args!("unknown template: {}", name.to_string_lossy())))
+}
+
+/// The error lists the template's files, so no separate `list` command is needed.
+fn parse_file(
+    template: &'static Template,
+    path: Option<OsString>,
+) -> Result<&'static TemplateFile, Error> {
+    let path = path.ok_or_else(|| usage("missing file path"))?;
+    path.to_str()
+        .and_then(|path| template.file(path))
+        .ok_or_else(|| {
+            let files: Vec<&str> = template.files().iter().map(|file| file.path).collect();
+            usage(format_args!(
+                "unknown file for {}: {} (files: {})",
+                template.name(),
+                path.to_string_lossy(),
+                files.join(", ")
+            ))
+        })
+}
+
+/// Built from the registry so a new template appears in the help by itself.
+fn usage_text() -> String {
+    let names = template::ALL
+        .iter()
+        .map(|template| template.name())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(
+        "usage: maestro add {names} [--dir <path>] [--merge] {COLOR_USAGE}\n       maestro doctor {COLOR_USAGE}\n       maestro print {names} <file>"
+    )
 }
 
 fn usage(message: impl Display) -> Error {
-    Error::Usage(format!("{message}\n{USAGE}"))
+    Error::Usage(format!("{message}\n{}", usage_text()))
 }
 
 #[cfg(test)]
@@ -197,7 +204,7 @@ mod tests {
 
     fn add(dir: &str) -> Command {
         Command::Add {
-            template: Template::ClaudeTmux,
+            template: &template::CLAUDE_TMUX,
             dir: PathBuf::from(dir),
             merge: false,
         }
@@ -277,7 +284,7 @@ mod tests {
     fn empty_dir_value() {
         let message = usage_message(&["add", "claude-tmux", "--dir", ""]);
         assert!(message.contains("--dir must not be empty"));
-        assert!(message.contains(USAGE));
+        assert!(message.contains(&usage_text()));
     }
 
     #[test]
@@ -307,7 +314,7 @@ mod tests {
 
     #[test]
     fn errors_include_usage_hint() {
-        assert!(usage_message(&[]).contains(USAGE));
+        assert!(usage_message(&[]).contains(&usage_text()));
     }
 
     #[cfg(unix)]
@@ -372,7 +379,7 @@ mod tests {
     fn color_invalid_value() {
         let message = usage_message(&["doctor", "--color", "rainbow"]);
         assert!(message.contains("auto, always or never, not: rainbow"));
-        assert!(message.contains(USAGE));
+        assert!(message.contains(&usage_text()));
     }
 
     #[test]
@@ -387,49 +394,96 @@ mod tests {
     }
 
     #[test]
-    fn print_targets() {
-        assert_eq!(
-            run(&["print", "claude-md"]).unwrap(),
-            Command::Print {
-                target: PrintTarget::ClaudeMd
-            }
-        );
-        assert_eq!(
-            run(&["print", "settings"]).unwrap(),
-            Command::Print {
-                target: PrintTarget::Settings
-            }
-        );
+    fn print_takes_a_template_and_one_of_its_files() {
+        for file in template::CLAUDE_TMUX.files() {
+            assert_eq!(
+                run(&["print", "claude-tmux", file.path]).unwrap(),
+                Command::Print {
+                    template: &template::CLAUDE_TMUX,
+                    file
+                }
+            );
+        }
     }
 
     #[test]
     fn print_accepts_and_ignores_color() {
-        let parsed = run_parsed(&["print", "settings", "--color", "always"]).unwrap();
+        let parsed =
+            run_parsed(&["print", "claude-tmux", "CLAUDE.md", "--color", "always"]).unwrap();
         assert_eq!(parsed.color, ColorChoice::Always);
     }
 
     #[test]
     fn print_rejects_dir() {
-        let message = usage_message(&["print", "settings", "--dir", "p"]);
+        let message = usage_message(&["print", "claude-tmux", "CLAUDE.md", "--dir", "p"]);
         assert!(message.contains("--dir is only valid with add"));
     }
 
     #[test]
-    fn print_needs_a_known_target() {
-        assert!(usage_message(&["print"]).contains("missing print target"));
-        assert!(usage_message(&["print", "nope"]).contains("unknown print target: nope"));
+    fn print_needs_a_known_template_and_file() {
+        assert!(usage_message(&["print"]).contains("missing template name"));
+        assert!(usage_message(&["print", "nope"]).contains("unknown template: nope"));
+        assert!(usage_message(&["print", "claude-tmux"]).contains("missing file path"));
+        // The old keywords are gone, not aliased.
+        assert!(usage_message(&["print", "claude-md"]).contains("unknown template: claude-md"));
+    }
+
+    #[test]
+    fn an_unknown_file_lists_the_templates_files() {
+        let message = usage_message(&["print", "claude-tmux", "nope.md"]);
+        assert!(
+            message.starts_with(
+                "unknown file for claude-tmux: nope.md (files: CLAUDE.md, .claude/settings.local.json, docs/agent-teams/README.md)\n"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn print_paths_must_match_exactly() {
+        for path in [
+            "claude.md",
+            "./CLAUDE.md",
+            "CLAUDE.md/",
+            "docs",
+            "",
+            "/CLAUDE.md",
+        ] {
+            assert!(
+                usage_message(&["print", "claude-tmux", path]).contains("unknown file for"),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
     fn print_rejects_extra_arguments() {
-        let message = usage_message(&["print", "settings", "more"]);
+        let message = usage_message(&["print", "claude-tmux", "CLAUDE.md", "more"]);
         assert!(message.contains("unexpected argument: more"));
     }
 
     #[test]
     fn usage_mentions_every_command() {
+        let usage = usage_text();
         for word in ["maestro add", "maestro doctor", "maestro print", "usage:"] {
-            assert!(USAGE.contains(word), "{word}");
+            assert!(usage.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn usage_is_exactly_the_documented_text() {
+        assert_eq!(
+            usage_text(),
+            "usage: maestro add claude-tmux [--dir <path>] [--merge] [--color auto|always|never]\n       maestro doctor [--color auto|always|never]\n       maestro print claude-tmux <file>"
+        );
+    }
+
+    #[test]
+    fn usage_lists_every_registered_template() {
+        for template in template::ALL {
+            assert!(usage_text().contains(template.name()));
+            let parsed = run(&["add", template.name()]).unwrap();
+            assert!(matches!(parsed, Command::Add { template: t, .. } if t == *template));
         }
     }
 
@@ -443,7 +497,7 @@ mod tests {
             assert_eq!(
                 run(args).unwrap(),
                 Command::Add {
-                    template: Template::ClaudeTmux,
+                    template: &template::CLAUDE_TMUX,
                     dir: PathBuf::from("."),
                     merge: true
                 }
@@ -467,8 +521,8 @@ mod tests {
     fn merge_is_only_valid_with_add() {
         for args in [
             ["doctor", "--merge"].as_slice(),
-            &["print", "settings", "--merge"],
-            &["--merge", "print", "claude-md"],
+            &["print", "claude-tmux", "CLAUDE.md", "--merge"],
+            &["--merge", "print", "claude-tmux", "CLAUDE.md"],
         ] {
             assert!(
                 usage_message(args).starts_with("--merge is only valid with add"),

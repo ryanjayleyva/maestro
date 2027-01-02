@@ -18,11 +18,12 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
 
 const CLAUDE_MD: &str = "CLAUDE.md";
 const SETTINGS: &str = ".claude/settings.local.json";
 const README: &str = "docs/agent-teams/README.md";
+use std::time::{Duration, Instant, SystemTime};
+
 const SENTINEL: &str = "SENTINEL_d41d8cd9_do_not_print";
 const WATCHDOG: Duration = Duration::from_secs(20);
 
@@ -239,6 +240,19 @@ fn assert_no_leak(run: &Run, needles: &[&str]) {
     }
 }
 
+/// The template's section heading, read from the template source of truth.
+fn heading() -> String {
+    let template = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/claude-tmux/CLAUDE.md"),
+    )
+    .unwrap();
+    template
+        .lines()
+        .find(|line| line.starts_with("## "))
+        .expect("template has a section heading")
+        .to_string()
+}
+
 fn is_root() -> bool {
     Command::new("id")
         .arg("-u")
@@ -261,19 +275,6 @@ fn stamp(path: &Path) -> (i64, i64, u64) {
         meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
         meta.ino(),
     )
-}
-
-/// The template's section heading, read from the template source of truth.
-fn heading() -> String {
-    let template = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/claude-tmux/CLAUDE.md"),
-    )
-    .unwrap();
-    template
-        .lines()
-        .find(|line| line.starts_with("## "))
-        .expect("template has a section heading")
-        .to_string()
 }
 
 fn count(haystack: &[u8], needle: &str) -> usize {
@@ -805,7 +806,7 @@ fn appended_section_matches_print_output() {
     let path = dir.seed(CLAUDE_MD, b"# Mine\n\nkeep\n");
     let result = add(dir.path(), true);
     assert_eq!(result.code, Some(0), "{}", result.both());
-    let printed = run(&["print", "claude-md"]);
+    let printed = run(&["print", "claude-tmux", "CLAUDE.md"]);
     let text = fs::read_to_string(&path).unwrap();
     assert!(
         text.starts_with("# Mine\n\nkeep\n\n"),
@@ -813,7 +814,7 @@ fn appended_section_matches_print_output() {
     );
     assert!(
         text.contains(printed.out().trim_end()),
-        "appended text differs from `maestro print claude-md`"
+        "appended text differs from `maestro print claude-tmux CLAUDE.md`"
     );
 }
 
@@ -874,8 +875,8 @@ fn merge_flag_misuse_is_a_usage_error_and_touches_nothing() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["doctor", "--merge"],
         vec!["doctor", "--dir", &d, "--merge"],
-        vec!["print", "--merge", "claude-md"],
-        vec!["print", "claude-md", "--merge"],
+        vec!["print", "--merge", "claude-tmux", "CLAUDE.md"],
+        vec!["print", "claude-tmux", "CLAUDE.md", "--merge"],
         vec!["add", "claude-tmux", "--dir", &d, "--merge", "--merge"],
         vec!["add", "claude-tmux", "--dir", &d, "--merge=1"],
         vec!["add", "claude-tmux", "--dir", &d, "--merg"],

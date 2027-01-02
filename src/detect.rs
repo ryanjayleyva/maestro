@@ -8,7 +8,7 @@
 //! What counts as configured is derived from the template itself, so a change
 //! to the template changes what is expected here.
 
-use crate::template;
+use crate::template::MergeDoc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Append {
@@ -24,9 +24,9 @@ pub enum Append {
 /// Present when a line outside code fences and HTML comments is exactly the
 /// template's section heading (trailing whitespace and a leading byte-order
 /// mark aside).
-pub fn is_configured(text: &str) -> bool {
+pub fn is_configured(text: &str, doc: &MergeDoc) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let heading = template::claude_md_heading();
+    let heading = doc.heading();
     let mut fence: Option<(char, usize)> = None;
     let mut in_comment = false;
 
@@ -92,11 +92,11 @@ fn fence_run(line: &str) -> Option<(char, usize, &str)> {
 
 /// The bytes to add after `existing` so the section is present. Existing bytes
 /// are never touched: this only ever extends the file.
-pub fn append_suffix(existing: &str) -> Append {
-    if is_configured(existing) {
+pub fn append_suffix(existing: &str, doc: &MergeDoc) -> Append {
+    if is_configured(existing, doc) {
         return Append::AlreadyPresent;
     }
-    let mut suffix = format!("{}{}\n", separator(existing), template::claude_md_section());
+    let mut suffix = format!("{}{}\n", separator(existing), doc.section);
     if uses_crlf(existing) {
         suffix = suffix.replace('\n', "\r\n");
     }
@@ -105,7 +105,7 @@ pub fn append_suffix(existing: &str) -> Append {
     result.push_str(&suffix);
     // An unclosed code fence, say, would swallow the section and make every
     // run append it again.
-    if is_configured(&result) {
+    if is_configured(&result, doc) {
         Append::Suffix(suffix)
     } else {
         Append::Unstable
@@ -135,13 +135,27 @@ fn separator(existing: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::CLAUDE_TMUX;
+
+    fn doc() -> MergeDoc {
+        CLAUDE_TMUX.merge_doc().unwrap()
+    }
+
+    // Shadow the real functions so each test reads against claude-tmux.
+    fn is_configured(text: &str) -> bool {
+        super::is_configured(text, &doc())
+    }
+
+    fn append_suffix(existing: &str) -> Append {
+        super::append_suffix(existing, &doc())
+    }
 
     fn heading() -> &'static str {
-        template::claude_md_heading()
+        doc().heading()
     }
 
     fn section() -> &'static str {
-        template::claude_md_section()
+        doc().section
     }
 
     fn suffix(existing: &str) -> String {

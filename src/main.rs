@@ -7,13 +7,14 @@ mod report;
 mod style;
 mod template;
 
-use cli::{ColorChoice, Command, Parsed, PrintTarget, Template};
+use cli::{ColorChoice, Command, Parsed};
 use error::Error;
 use install::Outcome;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use style::{Glyph, Style};
+use template::{Template, TemplateFile};
 
 /// What the process environment says about the terminal. This is the only
 /// place the environment and terminals are read; everything else is pure.
@@ -70,20 +71,18 @@ fn run(parsed: Parsed, terminal: &Terminal) -> Result<ExitCode, Error> {
             template,
             dir,
             merge,
-        } => add(&template, &dir, merge, &stdout_style),
+        } => add(template, &dir, merge, &stdout_style),
         Command::Doctor => Ok(doctor(&stdout_style)),
-        Command::Print { target } => Ok(print(&target)),
+        Command::Print { template, file } => Ok(print(template, file)),
     }
 }
 
 fn add(template: &Template, dir: &Path, merge: bool, style: &Style) -> Result<ExitCode, Error> {
-    let results = match template {
-        Template::ClaudeTmux => install::install(dir, merge)?,
-    };
+    let results = install::install(template, dir, merge)?;
 
     // One render covers both streams, so `failed:` lines on stderr follow the
     // stdout style; the banner only ever lands in the stdout half.
-    let report = report::render(&results, style, dir);
+    let report = report::render(template, &results, style, dir);
     let (head, tail) = report.stdout.split_at(report.stdout_head);
     let mut output_failed = emit(&mut io::stdout().lock(), head);
     output_failed |= emit(&mut io::stderr().lock(), &report.stderr);
@@ -104,8 +103,9 @@ fn doctor(style: &Style) -> ExitCode {
 }
 
 /// Only the raw template text, never decorated, so `>>` into a file is safe.
-fn print(target: &PrintTarget) -> ExitCode {
-    let output_failed = emit(&mut io::stdout().lock(), &report::render_print(target));
+fn print(template: &Template, file: &TemplateFile) -> ExitCode {
+    let lines = report::render_print(template, file);
+    let output_failed = emit(&mut io::stdout().lock(), &lines);
     exit_code(output_failed)
 }
 

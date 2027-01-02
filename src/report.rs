@@ -3,10 +3,9 @@
 //! Nothing here ever sees the contents of a user's file: outcomes carry only
 //! fixed reasons.
 
-use crate::cli::PrintTarget;
 use crate::install::{FileResult, Outcome};
 use crate::style::{Glyph, Style};
-use crate::template::{self, CLAUDE_MD, SETTINGS, TemplateFile};
+use crate::template::{Template, TemplateFile};
 use std::path::{Path, PathBuf};
 
 /// Lines to print, without trailing newlines.
@@ -24,35 +23,36 @@ pub struct Report {
 /// add by hand for a file that still needs it; rich output ends with a summary
 /// and numbered next steps instead. `dir` is the `--dir` value as given, used
 /// to make the rich commands copy-pasteable.
-pub fn render(results: &[FileResult], style: &Style, dir: &Path) -> Report {
-    render_with(results, style, dir, template::FILES)
-}
-
-/// The lines `maestro print` emits: raw template text, never decorated.
-pub fn render_print(target: &PrintTarget) -> Vec<String> {
-    match target {
-        // The blank first line keeps `>> CLAUDE.md` from gluing onto the last line.
-        PrintTarget::ClaudeMd => std::iter::once("")
-            .chain(template::claude_md_section().lines())
-            .map(str::to_owned)
-            .collect(),
-        PrintTarget::Settings => template::settings_json()
-            .lines()
-            .map(str::to_owned)
-            .collect(),
+pub fn render(template: &Template, results: &[FileResult], style: &Style, dir: &Path) -> Report {
+    if style.rich {
+        render_rich(template, results, style, dir)
+    } else {
+        render_plain(template, results)
     }
 }
 
-fn render_with(
-    results: &[FileResult],
-    style: &Style,
-    dir: &Path,
-    files: &[TemplateFile],
-) -> Report {
-    if style.rich {
-        render_rich(results, style, dir)
-    } else {
-        render_plain(results, files)
+/// The lines `maestro print` emits: raw template text, never decorated.
+/// The merge doc prints as its untitled section; every other file verbatim.
+pub fn render_print(template: &Template, file: &TemplateFile) -> Vec<String> {
+    let text = match template.merge_doc() {
+        Some(doc) if doc.path == file.path => {
+            // The blank first line keeps `>>` from gluing onto the last line of the user's file.
+            std::iter::once("").chain(doc.section.lines()).collect()
+        }
+        _ => file.contents.lines().collect::<Vec<_>>(),
+    };
+    text.into_iter().map(str::to_owned).collect()
+}
+
+/// The word that leads a file's line, shared by plain and rich output.
+fn verb(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Added => "added",
+        Outcome::Skipped { .. } => "skipped (exists)",
+        Outcome::Appended => "appended",
+        Outcome::Unchanged => "unchanged",
+        Outcome::Manual(_) => "manual",
+        Outcome::Failed(_) => "failed",
     }
 }
 
@@ -67,25 +67,22 @@ fn failed_text(error: &std::io::Error) -> String {
     clean(&error.to_string())
 }
 
-fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
+fn render_plain(template: &Template, results: &[FileResult]) -> Report {
     let mut report = Report {
         stdout: Vec::new(),
         stderr: Vec::new(),
         stdout_head: 0,
     };
     for result in results {
-        let path = result.path;
+        let line = format!("{}: {}", verb(&result.outcome), result.path);
         match &result.outcome {
-            Outcome::Added => report.stdout.push(format!("added: {path}")),
-            Outcome::Skipped { .. } => report.stdout.push(format!("skipped (exists): {path}")),
-            Outcome::Appended => report.stdout.push(format!("appended: {path}")),
-            Outcome::Unchanged => report.stdout.push(format!("unchanged: {path}")),
             Outcome::Manual(reason) => report
                 .stdout
-                .push(format!("manual: {path}: {reason}; left unchanged")),
+                .push(format!("{line}: {reason}; left unchanged")),
             Outcome::Failed(error) => report
                 .stderr
-                .push(format!("failed: {path}: {}", failed_text(error))),
+                .push(format!("{line}: {}", failed_text(error))),
+            _ => report.stdout.push(line),
         }
     }
     let mut last_was_note = false;
@@ -104,7 +101,7 @@ fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
                 is_note = true;
             }
             Outcome::Skipped { configured: false } | Outcome::Manual(_) => {
-                if let Some((lead_in, snippet)) = snippet(path, files) {
+                if let Some((lead_in, snippet)) = snippet(template, path) {
                     report.stdout.push(String::new());
                     report
                         .stdout
@@ -132,45 +129,46 @@ fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
 }
 
 /// Lead-in and body, taken from the template's own file so the text is not duplicated here.
-fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<(&'static str, &'a str)> {
-    let contents = files.iter().find(|f| f.path == path)?.contents;
-    match path {
-        // Drop the top-level title: the user's file already has its own.
-        CLAUDE_MD => Some((
-            "If it lacks this, add:",
-            template::section_without_title(contents),
-        )),
-        // A whole JSON object, so pasting it would break the user's file.
-        SETTINGS => Some(("If it lacks these keys, merge:", contents)),
-        _ => None,
+fn snippet(template: &Template, path: &str) -> Option<(&'static str, &'static str)> {
+    if let Some(doc) = template.merge_doc().filter(|doc| doc.path == path) {
+        // Without the top-level title: the user's file already has its own.
+        return Some(("If it lacks this, add:", doc.section));
     }
+    // A whole JSON object, so pasting it would break the user's file.
+    let settings = template.settings().filter(|file| file.path == path)?;
+    Some(("If it lacks these keys, merge:", settings.contents))
 }
 
 /// What the user still has to do by hand after a run.
 #[derive(Debug, PartialEq, Eq)]
 enum NextStep {
-    AddClaudeMdSection,
-    MergeSettings,
-    IgnoreSettings,
+    /// Carries the path of the file the step is about.
+    AddMergeDocSection(&'static str),
+    MergeSettings(&'static str),
+    IgnoreSettings(&'static str),
     FixFailures,
     CheckTmux,
 }
 
 /// Manual steps for files that still need them, then either the retry (when
 /// something failed, so tmux is not the next concern) or the tmux check.
-fn next_steps(results: &[FileResult]) -> Vec<NextStep> {
+fn next_steps(template: &Template, results: &[FileResult]) -> Vec<NextStep> {
     let outcome = |path: &str| results.iter().find(|r| r.path == path).map(|r| &r.outcome);
     let mut steps = Vec::new();
-    if matches!(
-        outcome(CLAUDE_MD),
-        Some(Outcome::Skipped { configured: false } | Outcome::Manual(_))
-    ) {
-        steps.push(NextStep::AddClaudeMdSection);
+    if let Some(doc) = template.merge_doc()
+        && matches!(
+            outcome(doc.path),
+            Some(Outcome::Skipped { configured: false } | Outcome::Manual(_))
+        )
+    {
+        steps.push(NextStep::AddMergeDocSection(doc.path));
     }
-    match outcome(SETTINGS) {
-        Some(Outcome::Skipped { .. }) => steps.push(NextStep::MergeSettings),
-        Some(Outcome::Added) => steps.push(NextStep::IgnoreSettings),
-        _ => {}
+    if let Some(settings) = template.settings() {
+        match outcome(settings.path) {
+            Some(Outcome::Skipped { .. }) => steps.push(NextStep::MergeSettings(settings.path)),
+            Some(Outcome::Added) => steps.push(NextStep::IgnoreSettings(settings.path)),
+            _ => {}
+        }
     }
     let failed = results
         .iter()
@@ -209,7 +207,7 @@ fn summary(results: &[FileResult]) -> String {
     format!("Done: {}. Nothing was overwritten.", parts.join(", "))
 }
 
-fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
+fn render_rich(template: &Template, results: &[FileResult], style: &Style, dir: &Path) -> Report {
     let mut report = Report {
         stdout: style.banner(),
         stderr: Vec::new(),
@@ -218,11 +216,11 @@ fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     for result in results {
         let path = result.path;
         let line = |glyph: Glyph, text: String| format!("{} {text}", style.glyph(glyph));
-        let (glyph, headline, detail) = match &result.outcome {
-            Outcome::Added => (Glyph::Added, format!("added: {path}"), None),
+        let headline = format!("{}: {path}", verb(&result.outcome));
+        let (glyph, detail) = match &result.outcome {
+            Outcome::Added => (Glyph::Added, None),
             Outcome::Skipped { configured } => (
                 Glyph::Skipped,
-                format!("skipped (exists): {path}"),
                 Some(if *configured {
                     "left unchanged; looks already configured".to_owned()
                 } else {
@@ -231,23 +229,20 @@ fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
             ),
             Outcome::Appended => (
                 Glyph::Added,
-                format!("appended: {path}"),
                 Some("maestro section added at the end; existing text untouched".to_owned()),
             ),
             Outcome::Unchanged => (
                 Glyph::Skipped,
-                format!("unchanged: {path}"),
                 Some("looks already configured; nothing to do".to_owned()),
             ),
             Outcome::Manual(reason) => (
                 Glyph::Warn,
-                format!("manual: {path}"),
                 Some(format!("not appended ({reason}); left unchanged")),
             ),
             Outcome::Failed(error) => {
                 report.stderr.push(line(
                     Glyph::Failed,
-                    format!("failed: {path}: {}", failed_text(error)),
+                    format!("{headline}: {}", failed_text(error)),
                 ));
                 continue;
             }
@@ -265,64 +260,80 @@ fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     report.stdout.push(summary(results));
     report.stdout.push(String::new());
 
-    let steps = next_steps(results);
+    let steps = next_steps(template, results);
     let appended = results
         .iter()
         .any(|r| matches!(r.outcome, Outcome::Appended));
-    let by_hand = steps
-        .iter()
-        .any(|s| matches!(s, NextStep::AddClaudeMdSection | NextStep::MergeSettings));
+    let by_hand = steps.iter().any(|s| {
+        matches!(
+            s,
+            NextStep::AddMergeDocSection(_) | NextStep::MergeSettings(_)
+        )
+    });
     report.stdout.push(if by_hand && !appended {
         "Next steps (your files were left untouched)".to_owned()
     } else {
         "Next steps".to_owned()
     });
     for (number, step) in steps.iter().enumerate() {
-        report.stdout.extend(step_lines(number + 1, step, dir));
+        report
+            .stdout
+            .extend(step_lines(template, number + 1, step, dir));
     }
-    if steps.contains(&NextStep::AddClaudeMdSection) {
+    let offered = steps.iter().find_map(|step| match step {
+        NextStep::AddMergeDocSection(path) => Some(*path),
+        _ => None,
+    });
+    if let Some(path) = offered {
         report.stdout.push(String::new());
         report
             .stdout
-            .push("  Or let maestro append the CLAUDE.md section:".to_owned());
-        report.stdout.push(format!("       {}", merge_command(dir)));
+            .push(format!("  Or let maestro append the {path} section:"));
+        report
+            .stdout
+            .push(format!("       {}", merge_command(template, dir)));
     }
     report
 }
 
-/// `maestro add claude-tmux --merge`, carrying `--dir` when it was given.
-fn merge_command(dir: &Path) -> String {
+/// `maestro add <template> --merge`, carrying `--dir` when it was given.
+fn merge_command(template: &Template, dir: &Path) -> String {
+    let name = template.name();
     if dir == Path::new(".") {
-        "maestro add claude-tmux --merge".to_owned()
+        format!("maestro add {name} --merge")
     } else {
         format!(
-            "maestro add claude-tmux --dir {} --merge",
+            "maestro add {name} --dir {} --merge",
             shell_word(&clean(&dir.to_string_lossy()))
         )
     }
 }
 
-fn step_lines(number: usize, step: &NextStep, dir: &Path) -> Vec<String> {
+fn step_lines(template: &Template, number: usize, step: &NextStep, dir: &Path) -> Vec<String> {
     match step {
-        NextStep::AddClaudeMdSection => vec![
-            format!("  {number}. Add the maestro section to CLAUDE.md:"),
+        NextStep::AddMergeDocSection(path) => vec![
+            format!("  {number}. Add the maestro section to {path}:"),
             format!(
-                "       maestro print claude-md >> {}",
-                shell_word(&in_dir(dir, CLAUDE_MD))
+                "       maestro print {} {path} >> {}",
+                template.name(),
+                shell_word(&in_dir(dir, path))
             ),
         ],
-        NextStep::MergeSettings => vec![
+        NextStep::MergeSettings(path) => vec![
             format!(
                 "  {number}. Merge these keys into {} (keep yours):",
-                shell_word(&in_dir(dir, SETTINGS))
+                shell_word(&in_dir(dir, path))
             ),
-            "       maestro print settings".to_owned(),
+            format!("       maestro print {} {path}", template.name()),
         ],
-        NextStep::IgnoreSettings => vec![format!(
-            "  {number}. If it is not already ignored, add {SETTINGS} to .gitignore."
+        NextStep::IgnoreSettings(path) => vec![format!(
+            "  {number}. If it is not already ignored, add {path} to .gitignore."
         )],
         NextStep::FixFailures => vec![
-            format!("  {number}. Fix the cause above, then re-run `maestro add claude-tmux`."),
+            format!(
+                "  {number}. Fix the cause above, then re-run `maestro add {}`.",
+                template.name()
+            ),
             "     Existing files are left unchanged.".to_owned(),
         ],
         NextStep::CheckTmux => {
@@ -366,20 +377,30 @@ mod tests {
     use crate::style::Style;
     use std::io;
 
-    const FILES: &[TemplateFile] = &[
-        TemplateFile {
-            path: CLAUDE_MD,
-            contents: "# Title\n\n## Section\nbody\n",
-        },
-        TemplateFile {
-            path: SETTINGS,
-            contents: "{\n  \"a\": 1\n}\n",
-        },
-        TemplateFile {
-            path: "docs/x.md",
-            contents: "docs\n",
-        },
-    ];
+    use crate::template::{self, TemplateFile};
+
+    const CLAUDE_MD: &str = "CLAUDE.md";
+    const SETTINGS: &str = ".claude/settings.local.json";
+
+    const TEST: Template = Template::new(
+        "claude-tmux",
+        &[
+            TemplateFile {
+                path: CLAUDE_MD,
+                contents: "# Title\n\n## Section\nbody\n",
+            },
+            TemplateFile {
+                path: SETTINGS,
+                contents: "{\n  \"a\": 1\n}\n",
+            },
+            TemplateFile {
+                path: "docs/x.md",
+                contents: "docs\n",
+            },
+        ],
+        Some(CLAUDE_MD),
+        Some(SETTINGS),
+    );
 
     fn result(path: &'static str, outcome: Outcome) -> FileResult {
         FileResult { path, outcome }
@@ -390,7 +411,7 @@ mod tests {
     }
 
     fn render_test(results: &[FileResult]) -> Report {
-        render_with(results, &Style::plain(), Path::new("."), FILES)
+        render(&TEST, results, &Style::plain(), Path::new("."))
     }
 
     #[test]
@@ -519,18 +540,63 @@ mod tests {
     }
 
     #[test]
-    fn claude_md_without_a_section_uses_the_whole_file() {
-        let files = [TemplateFile {
-            path: CLAUDE_MD,
-            contents: "plain\n",
-        }];
-        let report = render_with(
-            &[result(CLAUDE_MD, Outcome::Skipped { configured: false })],
-            &Style::plain(),
-            Path::new("."),
-            &files,
+    fn a_template_without_a_merge_doc_or_settings_has_no_special_steps() {
+        const PLAIN: Template = Template::new(
+            "plain",
+            &[TemplateFile {
+                path: "AGENTS.md",
+                contents: "agents\n",
+            }],
+            None,
+            None,
         );
-        assert_eq!(report.stdout.last().unwrap(), "plain");
+        let skipped = [result("AGENTS.md", Outcome::Skipped { configured: false })];
+        for style in [Style::plain(), RICH] {
+            let text = render(&PLAIN, &skipped, &style, Path::new("."))
+                .stdout
+                .join("\n");
+            assert!(!text.contains("maestro print"), "{text}");
+            assert!(!text.contains("--merge"), "{text}");
+            assert!(!text.contains("CLAUDE.md"), "{text}");
+        }
+        let rich = render(&PLAIN, &skipped, &RICH, Path::new("."))
+            .stdout
+            .join("\n");
+        assert!(rich.contains("Check tmux with `maestro doctor`."), "{rich}");
+    }
+
+    #[test]
+    fn hints_follow_the_merge_docs_own_path() {
+        const OTHER: Template = Template::new(
+            "other",
+            &[TemplateFile {
+                path: "AGENTS.md",
+                contents: "# T\n\n## Agents\nbody\n",
+            }],
+            Some("AGENTS.md"),
+            None,
+        );
+        let skipped = [result("AGENTS.md", Outcome::Skipped { configured: false })];
+        let text = render(&OTHER, &skipped, &RICH, Path::new("proj"))
+            .stdout
+            .join("\n");
+        assert!(
+            text.contains("Add the maestro section to AGENTS.md:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("maestro print other AGENTS.md >> proj/AGENTS.md"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Or let maestro append the AGENTS.md section:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("maestro add other --dir proj --merge"),
+            "{text}"
+        );
+        assert!(!text.contains("CLAUDE.md"), "{text}");
     }
 
     #[test]
@@ -549,6 +615,7 @@ mod tests {
     #[test]
     fn real_template_snippets_are_non_empty() {
         let report = render(
+            &template::CLAUDE_TMUX,
             &[
                 result(CLAUDE_MD, Outcome::Skipped { configured: false }),
                 result(SETTINGS, Outcome::Skipped { configured: false }),
@@ -572,11 +639,11 @@ mod tests {
     };
 
     fn rich(results: &[FileResult]) -> Report {
-        render_with(results, &RICH, Path::new("."), FILES)
+        render(&TEST, results, &RICH, Path::new("."))
     }
 
     fn rich_in(dir: &str, results: &[FileResult]) -> Report {
-        render_with(results, &RICH, Path::new(dir), FILES)
+        render(&TEST, results, &RICH, Path::new(dir))
     }
 
     /// Everything after the banner, which is the only part allowed to carry ESC.
@@ -686,9 +753,13 @@ mod tests {
         assert!(
             md.stdout
                 .iter()
-                .any(|l| l.ends_with("claude-md >> CLAUDE.md"))
+                .any(|l| l.ends_with("claude-tmux CLAUDE.md >> CLAUDE.md"))
         );
-        assert!(!md.stdout.iter().any(|l| l.contains("print settings")));
+        assert!(
+            !md.stdout
+                .iter()
+                .any(|l| l.contains("print claude-tmux .claude/settings.local.json"))
+        );
 
         let settings = rich(&[result(SETTINGS, Outcome::Skipped { configured: false })]);
         assert!(settings.stdout.iter().any(|l| l == untouched));
@@ -696,7 +767,7 @@ mod tests {
             settings
                 .stdout
                 .iter()
-                .any(|l| l.trim() == "maestro print settings")
+                .any(|l| l.trim() == "maestro print claude-tmux .claude/settings.local.json")
         );
         assert!(!settings.stdout.iter().any(|l| l.contains("claude-md")));
     }
@@ -717,9 +788,9 @@ mod tests {
             [
                 "Next steps (your files were left untouched)",
                 "  1. Add the maestro section to CLAUDE.md:",
-                "       maestro print claude-md >> CLAUDE.md",
+                "       maestro print claude-tmux CLAUDE.md >> CLAUDE.md",
                 "  2. Merge these keys into .claude/settings.local.json (keep yours):",
-                "       maestro print settings",
+                "       maestro print claude-tmux .claude/settings.local.json",
                 "  3. Then check tmux with `maestro doctor`.",
                 "",
                 "  Or let maestro append the CLAUDE.md section:",
@@ -776,7 +847,8 @@ mod tests {
             rich: true,
             color: true,
         };
-        let report = render_with(
+        let report = render(
+            &TEST,
             &[
                 result(CLAUDE_MD, Outcome::Skipped { configured: false }),
                 result("a", Outcome::Added),
@@ -784,7 +856,6 @@ mod tests {
             ],
             &style,
             Path::new("."),
-            FILES,
         );
         let banner = style.banner().len();
         assert!(report.stdout[banner..].iter().all(|l| !l.contains('\x1b')));
@@ -815,22 +886,22 @@ mod tests {
         let cases = [
             (
                 "proj",
-                "claude-md >> proj/CLAUDE.md",
+                "claude-tmux CLAUDE.md >> proj/CLAUDE.md",
                 "into proj/.claude/settings.local.json",
             ),
             (
                 "/a/b-c_d.e",
-                "claude-md >> /a/b-c_d.e/CLAUDE.md",
+                "claude-tmux CLAUDE.md >> /a/b-c_d.e/CLAUDE.md",
                 "into /a/b-c_d.e/.claude",
             ),
             (
                 "my proj",
-                "claude-md >> 'my proj/CLAUDE.md'",
+                "claude-tmux CLAUDE.md >> 'my proj/CLAUDE.md'",
                 "into 'my proj/.claude/settings.local.json'",
             ),
             (
                 "it's",
-                "claude-md >> 'it'\\''s/CLAUDE.md'",
+                "claude-tmux CLAUDE.md >> 'it'\\''s/CLAUDE.md'",
                 "into 'it'\\''s/.claude",
             ),
         ];
@@ -862,30 +933,48 @@ mod tests {
         assert!(report.stdout.iter().all(|l| !l.contains('\x1b')));
     }
 
+    fn printed(path: &str) -> Vec<String> {
+        let file = template::CLAUDE_TMUX.file(path).unwrap();
+        render_print(&template::CLAUDE_TMUX, file)
+    }
+
     #[test]
-    fn print_claude_md_is_a_blank_line_then_the_untitled_section() {
-        let lines = render_print(&PrintTarget::ClaudeMd);
+    fn print_of_the_merge_doc_is_a_blank_line_then_the_untitled_section() {
+        let lines = printed("CLAUDE.md");
         assert_eq!(lines[0], "");
         assert!(lines[1].starts_with("## "));
-        assert_eq!(lines[1..].join("\n"), template::claude_md_section());
+        assert_eq!(
+            lines[1..].join("\n"),
+            template::CLAUDE_TMUX.merge_doc().unwrap().section
+        );
         assert!(lines.iter().all(|l| !l.contains('\x1b')));
     }
 
     #[test]
-    fn print_settings_is_the_template_file_verbatim() {
-        let lines = render_print(&PrintTarget::Settings);
-        assert_eq!(format!("{}\n", lines.join("\n")), template::settings_json());
+    fn print_of_any_other_file_is_verbatim() {
+        for file in template::CLAUDE_TMUX.files() {
+            if file.path == "CLAUDE.md" {
+                continue;
+            }
+            let lines = printed(file.path);
+            assert_eq!(
+                format!("{}\n", lines.join("\n")),
+                file.contents,
+                "{}",
+                file.path
+            );
+        }
     }
 
     #[test]
     fn every_template_file_renders_in_both_styles() {
-        for file in template::FILES {
+        for file in template::CLAUDE_TMUX.files() {
             for style in [Style::plain(), RICH] {
-                let report = render_with(
+                let report = render(
+                    &template::CLAUDE_TMUX,
                     &[result(file.path, Outcome::Skipped { configured: false })],
                     &style,
                     Path::new("."),
-                    template::FILES,
                 );
                 let line = format!("skipped (exists): {}", file.path);
                 assert!(

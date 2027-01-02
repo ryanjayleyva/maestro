@@ -280,15 +280,17 @@ fn render_rich(template: &Template, results: &[FileResult], style: &Style, dir: 
             .stdout
             .extend(step_lines(template, number + 1, step, dir));
     }
-    let offered = steps.iter().find_map(|step| match step {
-        NextStep::AddMergeDocSection(path) => Some(*path),
-        _ => None,
+    // Only a plain skip can be fixed by `--merge`; a refused merge would refuse again.
+    let offered = template.merge_doc().filter(|doc| {
+        results.iter().any(|r| {
+            r.path == doc.path && matches!(r.outcome, Outcome::Skipped { configured: false })
+        })
     });
-    if let Some(path) = offered {
+    if let Some(doc) = offered {
         report.stdout.push(String::new());
         report
             .stdout
-            .push(format!("  Or let maestro append the {path} section:"));
+            .push(format!("  Or let maestro append the {} section:", doc.path));
         report
             .stdout
             .push(format!("       {}", merge_command(template, dir)));
@@ -1018,6 +1020,27 @@ mod tests {
                 .iter()
                 .any(|l| l == "  2. Then check tmux with `maestro doctor`.")
         );
+    }
+
+    #[test]
+    fn rich_merge_hint_is_only_offered_when_merge_was_not_tried() {
+        let hint = "Or let maestro append";
+        let text = |outcome| rich(&[result(CLAUDE_MD, outcome)]).stdout.join("\n");
+
+        assert!(text(Outcome::Skipped { configured: false }).contains(hint));
+        // A refused merge would refuse again, so it is not suggested.
+        for reason in [
+            ManualReason::Symlink,
+            ManualReason::ReadOnly,
+            ManualReason::TooLarge,
+        ] {
+            let out = text(Outcome::Manual(reason));
+            assert!(!out.contains(hint), "{reason}");
+            assert!(
+                out.contains("maestro print claude-tmux CLAUDE.md >>"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

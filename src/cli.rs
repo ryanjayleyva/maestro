@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::error::Error;
 
-const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>] [--color auto|always|never]\n       maestro doctor [--color auto|always|never]\n       maestro print claude-md|settings";
+const USAGE: &str = "usage: maestro add claude-tmux [--dir <path>] [--merge] [--color auto|always|never]\n       maestro doctor [--color auto|always|never]\n       maestro print claude-md|settings";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Template {
@@ -21,9 +21,15 @@ pub enum PrintTarget {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Add { template: Template, dir: PathBuf },
+    Add {
+        template: Template,
+        dir: PathBuf,
+        merge: bool,
+    },
     Doctor,
-    Print { target: PrintTarget },
+    Print {
+        target: PrintTarget,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,12 +46,13 @@ pub struct Parsed {
     pub color: ColorChoice,
 }
 
-/// `args` excludes the program name. `--dir` and `--color` may appear anywhere.
+/// `args` excludes the program name. `--dir`, `--merge` and `--color` may appear anywhere.
 pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, Error> {
     let mut args = args.into_iter();
     let mut positional = Vec::new();
     let mut dir = None;
     let mut color = None;
+    let mut merge = false;
 
     while let Some(arg) = args.next() {
         if arg == "--dir" {
@@ -61,6 +68,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, Error>
             if color.replace(parse_color(&value)?).is_some() {
                 return Err(usage("--color given more than once"));
             }
+        } else if arg == "--merge" {
+            if std::mem::replace(&mut merge, true) {
+                return Err(usage("--merge given more than once"));
+            }
         } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
             return Err(usage(format_args!(
                 "unknown flag: {}",
@@ -72,7 +83,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, Error>
     }
 
     let color = color.unwrap_or_default();
-    let command = parse_command(positional, dir)?;
+    let command = parse_command(positional, dir, merge)?;
     Ok(Parsed { command, color })
 }
 
@@ -88,12 +99,19 @@ fn parse_color(value: &OsStr) -> Result<ColorChoice, Error> {
     }
 }
 
-fn parse_command(positional: Vec<OsString>, dir: Option<PathBuf>) -> Result<Command, Error> {
+fn parse_command(
+    positional: Vec<OsString>,
+    dir: Option<PathBuf>,
+    merge: bool,
+) -> Result<Command, Error> {
     let mut positional = positional.into_iter();
     let command = positional.next().ok_or_else(|| usage("missing command"))?;
     if command == "doctor" || command == "print" {
         if dir.is_some() {
             return Err(usage("--dir is only valid with add"));
+        }
+        if merge {
+            return Err(usage("--merge is only valid with add"));
         }
         if command == "doctor" {
             return match positional.next() {
@@ -143,6 +161,7 @@ fn parse_command(positional: Vec<OsString>, dir: Option<PathBuf>) -> Result<Comm
     Ok(Command::Add {
         template,
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+        merge,
     })
 }
 
@@ -180,6 +199,7 @@ mod tests {
         Command::Add {
             template: Template::ClaudeTmux,
             dir: PathBuf::from(dir),
+            merge: false,
         }
     }
 
@@ -411,5 +431,86 @@ mod tests {
         for word in ["maestro add", "maestro doctor", "maestro print", "usage:"] {
             assert!(USAGE.contains(word), "{word}");
         }
+    }
+
+    #[test]
+    fn merge_flag_parses_anywhere_for_add() {
+        for args in [
+            ["add", "claude-tmux", "--merge"].as_slice(),
+            &["--merge", "add", "claude-tmux"],
+            &["add", "--merge", "claude-tmux"],
+        ] {
+            assert_eq!(
+                run(args).unwrap(),
+                Command::Add {
+                    template: Template::ClaudeTmux,
+                    dir: PathBuf::from("."),
+                    merge: true
+                }
+            );
+        }
+        assert!(matches!(
+            run(&["add", "claude-tmux", "--dir", "x", "--merge"]),
+            Ok(Command::Add { merge: true, .. })
+        ));
+    }
+
+    #[test]
+    fn merge_is_off_by_default() {
+        assert!(matches!(
+            run(&["add", "claude-tmux"]),
+            Ok(Command::Add { merge: false, .. })
+        ));
+    }
+
+    #[test]
+    fn merge_is_only_valid_with_add() {
+        for args in [
+            ["doctor", "--merge"].as_slice(),
+            &["print", "settings", "--merge"],
+            &["--merge", "print", "claude-md"],
+        ] {
+            assert!(
+                usage_message(args).starts_with("--merge is only valid with add"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_merge_is_an_error() {
+        assert!(
+            usage_message(&["add", "claude-tmux", "--merge", "--merge"])
+                .starts_with("--merge given more than once")
+        );
+    }
+
+    #[test]
+    fn merge_lookalikes_are_rejected() {
+        for bad in ["--merge=1", "--MERGE", "--merg", "-merge"] {
+            assert!(
+                usage_message(&["add", "claude-tmux", bad]).starts_with("unknown flag"),
+                "{bad}"
+            );
+        }
+        // A flag's value is never a flag.
+        assert!(run(&["add", "claude-tmux", "--color", "--merge"]).is_err());
+        assert!(run(&["add", "claude-tmux", "--merge", "--dir"]).is_err());
+    }
+
+    #[test]
+    fn merge_as_dir_value_is_a_directory_name() {
+        let Command::Add { dir, merge, .. } =
+            run(&["add", "claude-tmux", "--dir", "--merge"]).unwrap()
+        else {
+            panic!("expected add");
+        };
+        assert_eq!(dir, PathBuf::from("--merge"));
+        assert!(!merge);
+    }
+
+    #[test]
+    fn usage_mentions_merge() {
+        assert!(usage_message(&[]).contains("[--merge]"));
     }
 }

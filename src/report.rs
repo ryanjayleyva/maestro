@@ -1,6 +1,10 @@
 //! Turns install results into the text maestro prints. Does no I/O.
+//!
+//! Nothing here ever sees the contents of a user's file: outcomes carry only
+//! fixed reasons and key names taken from the template.
 
 use crate::cli::PrintTarget;
+use crate::detect::Detection;
 use crate::install::{FileResult, Outcome};
 use crate::style::{Glyph, Style};
 use crate::template::{self, CLAUDE_MD, SETTINGS, TemplateFile};
@@ -18,9 +22,9 @@ pub struct Report {
 }
 
 /// One line per file, in result order. Plain output ends with the snippets to
-/// add by hand for a skipped `CLAUDE.md` or `.claude/settings.local.json`;
-/// rich output ends with a summary and numbered next steps instead. `dir` is
-/// the `--dir` value as given, used to make the rich commands copy-pasteable.
+/// add by hand for a file that still needs it; rich output ends with a summary
+/// and numbered next steps instead. `dir` is the `--dir` value as given, used
+/// to make the rich commands copy-pasteable.
 pub fn render(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     render_with(results, style, dir, template::FILES)
 }
@@ -53,6 +57,37 @@ fn render_with(
     }
 }
 
+/// The two files maestro can inspect and merge; every other file is only
+/// ever added or skipped.
+fn is_mergeable(path: &str) -> bool {
+    path == CLAUDE_MD || path == SETTINGS
+}
+
+/// Control characters (say ESC in a directory name) must not reach a terminal.
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Names only, never values: the keys come from the template.
+fn conflict_text<K: AsRef<str>>(keys: &[K]) -> String {
+    let names: Vec<&str> = keys.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [one] => format!("{one} is already set to a different value"),
+        many => format!("{} are already set to different values", many.join(", ")),
+    }
+}
+
+/// Files that still need the user's hands: a conflict or a refused merge.
+fn needs_attention(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Conflict(_) | Outcome::Manual(_))
+}
+
+fn failed_text(error: &std::io::Error) -> String {
+    clean(&error.to_string())
+}
+
 fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
     let mut report = Report {
         stdout: Vec::new(),
@@ -60,28 +95,73 @@ fn render_plain(results: &[FileResult], files: &[TemplateFile]) -> Report {
         stdout_head: 0,
     };
     for result in results {
+        let path = result.path;
         match &result.outcome {
-            Outcome::Added => report.stdout.push(format!("added: {}", result.path)),
-            Outcome::Skipped => report
+            Outcome::Added => report.stdout.push(format!("added: {path}")),
+            Outcome::Skipped(_) => report.stdout.push(format!("skipped (exists): {path}")),
+            Outcome::Appended => report.stdout.push(format!("appended: {path}")),
+            Outcome::Merged => report.stdout.push(format!("merged: {path}")),
+            Outcome::Unchanged => report.stdout.push(format!("unchanged: {path}")),
+            Outcome::Conflict(keys) => report.stdout.push(format!(
+                "conflict: {path}: {}; left unchanged",
+                conflict_text(keys)
+            )),
+            Outcome::Manual(reason) => report
                 .stdout
-                .push(format!("skipped (exists): {}", result.path)),
+                .push(format!("manual: {path}: {reason}; left unchanged")),
             Outcome::Failed(error) => report
                 .stderr
-                .push(format!("failed: {}: {error}", result.path)),
+                .push(format!("failed: {path}: {}", failed_text(error))),
         }
     }
+    let mut last_was_note = false;
     for result in results {
-        if matches!(result.outcome, Outcome::Skipped)
-            && let Some((lead_in, snippet)) = snippet(result.path, files)
-        {
-            report.stdout.push(String::new());
-            report.stdout.push(format!(
-                "{} exists and was left unchanged. {lead_in}",
-                result.path
-            ));
-            report.stdout.push(String::new());
-            report.stdout.extend(snippet.lines().map(str::to_owned));
+        let path = result.path;
+        let mut is_note = false;
+        match &result.outcome {
+            Outcome::Skipped(Detection::Present) if is_mergeable(path) => {
+                // Consecutive notes stay together under one blank line.
+                if !last_was_note {
+                    report.stdout.push(String::new());
+                }
+                report.stdout.push(format!(
+                    "{path} exists and looks already configured; left unchanged."
+                ));
+                is_note = true;
+            }
+            Outcome::Skipped(_) | Outcome::Manual(_) => {
+                if let Some((lead_in, snippet)) = snippet(path, files) {
+                    report.stdout.push(String::new());
+                    report
+                        .stdout
+                        .push(format!("{path} exists and was left unchanged. {lead_in}"));
+                    report.stdout.push(String::new());
+                    report.stdout.extend(snippet.lines().map(str::to_owned));
+                }
+            }
+            Outcome::Conflict(_) => {
+                if let Some((_, snippet)) = snippet(path, files) {
+                    report.stdout.push(String::new());
+                    report.stdout.push(format!(
+                        "{path} exists and was left unchanged. Your value differs from the template; if you want the template's, edit it by hand. Template keys:"
+                    ));
+                    report.stdout.push(String::new());
+                    report.stdout.extend(snippet.lines().map(str::to_owned));
+                }
+            }
+            _ => {}
         }
+        last_was_note = is_note;
+    }
+    let remaining = results
+        .iter()
+        .filter(|r| needs_attention(&r.outcome))
+        .count();
+    if remaining > 0 {
+        report.stdout.push(String::new());
+        report.stdout.push(format!(
+            "manual steps remain: {remaining} file(s) (see above)"
+        ));
     }
     report.stdout_head = report.stdout.len();
     report
@@ -107,24 +187,35 @@ fn snippet<'a>(path: &str, files: &'a [TemplateFile]) -> Option<(&'static str, &
 enum NextStep {
     AddClaudeMdSection,
     MergeSettings,
+    ReviewSettings,
     FixFailures,
     CheckTmux,
 }
 
-/// Manual steps for skipped files, then either the retry (when something
-/// failed, so tmux is not the next concern) or the tmux check.
+/// Manual steps for files that still need them, then either the retry (when
+/// something failed, so tmux is not the next concern) or the tmux check.
+/// Files that were added, merged, appended, unchanged or look configured
+/// need nothing.
 fn next_steps(results: &[FileResult]) -> Vec<NextStep> {
-    let skipped = |path| {
-        results
-            .iter()
-            .any(|r| r.path == path && matches!(r.outcome, Outcome::Skipped))
+    // `Some(true)`: a conflict to review; `Some(false)`: a merge to do by hand.
+    let pending = |path: &str| {
+        let result = results.iter().find(|r| r.path == path)?;
+        match &result.outcome {
+            Outcome::Skipped(Detection::Missing | Detection::Unknown) | Outcome::Manual(_) => {
+                Some(false)
+            }
+            Outcome::Conflict(_) => Some(true),
+            _ => None,
+        }
     };
     let mut steps = Vec::new();
-    if skipped(CLAUDE_MD) {
+    if pending(CLAUDE_MD).is_some() {
         steps.push(NextStep::AddClaudeMdSection);
     }
-    if skipped(SETTINGS) {
-        steps.push(NextStep::MergeSettings);
+    match pending(SETTINGS) {
+        Some(false) => steps.push(NextStep::MergeSettings),
+        Some(true) => steps.push(NextStep::ReviewSettings),
+        None => {}
     }
     let failed = results
         .iter()
@@ -137,38 +228,131 @@ fn next_steps(results: &[FileResult]) -> Vec<NextStep> {
     steps
 }
 
+#[derive(Default)]
+struct Counts {
+    added: usize,
+    appended: usize,
+    merged: usize,
+    unchanged: usize,
+    conflict: usize,
+    manual: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+impl Counts {
+    /// added, skipped and failed always; the merge counts only when non-zero.
+    fn summary(&self) -> Vec<String> {
+        let mut parts = vec![format!("{} added", self.added)];
+        for (count, name) in [
+            (self.appended, "appended"),
+            (self.merged, "merged"),
+            (self.unchanged, "unchanged"),
+            (self.conflict, "conflict"),
+            (self.manual, "manual"),
+        ] {
+            if count > 0 {
+                parts.push(format!("{count} {name}"));
+            }
+        }
+        parts.push(format!("{} skipped", self.skipped));
+        parts.push(format!("{} failed", self.failed));
+        let counts = parts.join(", ");
+        // A merge rewrites the settings file, so "nothing was overwritten"
+        // would be false; an append never rewrites existing bytes. The longer
+        // sentence goes on its own line to stay within 72 columns.
+        if self.merged > 0 {
+            vec![
+                format!("Done: {counts}."),
+                "Your existing values were kept; the merged file was reformatted.".to_owned(),
+            ]
+        } else {
+            vec![format!("Done: {counts}. Nothing was overwritten.")]
+        }
+    }
+}
+
 fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     let mut report = Report {
         stdout: style.banner(),
         stderr: Vec::new(),
         stdout_head: 0,
     };
-    let (mut added, mut skipped, mut failed) = (0, 0, 0);
+    let mut counts = Counts::default();
     for result in results {
+        let path = result.path;
+        let line = |glyph: Glyph, text: String| format!("{} {text}", style.glyph(glyph));
         match &result.outcome {
             Outcome::Added => {
-                added += 1;
-                report.stdout.push(format!(
-                    "{} added: {}",
-                    style.glyph(Glyph::Added),
-                    result.path
-                ));
+                counts.added += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Added, format!("added: {path}")));
             }
-            Outcome::Skipped => {
-                skipped += 1;
-                report.stdout.push(format!(
-                    "{} skipped (exists): {}",
-                    style.glyph(Glyph::Skipped),
-                    result.path
-                ));
-                report.stdout.push("    left unchanged".to_owned());
+            Outcome::Skipped(detection) => {
+                counts.skipped += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Skipped, format!("skipped (exists): {path}")));
+                report.stdout.push(
+                    if *detection == Detection::Present && is_mergeable(path) {
+                        "    left unchanged; looks already configured"
+                    } else {
+                        "    left unchanged"
+                    }
+                    .to_owned(),
+                );
+            }
+            Outcome::Appended => {
+                counts.appended += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Added, format!("appended: {path}")));
+                report.stdout.push(
+                    "    maestro section added at the end; existing text untouched".to_owned(),
+                );
+            }
+            Outcome::Merged => {
+                counts.merged += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Added, format!("merged: {path}")));
+                report.stdout.push(
+                    "    added the missing keys, kept yours; file was reformatted".to_owned(),
+                );
+            }
+            Outcome::Unchanged => {
+                counts.unchanged += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Skipped, format!("unchanged: {path}")));
+                report
+                    .stdout
+                    .push("    looks already configured; nothing to do".to_owned());
+            }
+            Outcome::Conflict(keys) => {
+                counts.conflict += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Warn, format!("conflict: {path}")));
+                report
+                    .stdout
+                    .push(format!("    {}; left unchanged", conflict_text(keys)));
+            }
+            Outcome::Manual(reason) => {
+                counts.manual += 1;
+                report
+                    .stdout
+                    .push(line(Glyph::Warn, format!("manual: {path}")));
+                report
+                    .stdout
+                    .push(format!("    not merged ({reason}); left unchanged"));
             }
             Outcome::Failed(error) => {
-                failed += 1;
-                report.stderr.push(format!(
-                    "{} failed: {}: {error}",
-                    style.glyph(Glyph::Failed),
-                    result.path
+                counts.failed += 1;
+                report.stderr.push(line(
+                    Glyph::Failed,
+                    format!("failed: {path}: {}", failed_text(error)),
                 ));
             }
         }
@@ -178,13 +362,12 @@ fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     if report.stdout.last().is_some_and(|line| !line.is_empty()) {
         report.stdout.push(String::new());
     }
-    report.stdout.push(format!(
-        "Done: {added} added, {skipped} skipped, {failed} failed. Nothing was overwritten."
-    ));
+    report.stdout.extend(counts.summary());
     report.stdout.push(String::new());
 
     let steps = next_steps(results);
-    report.stdout.push(if steps.len() > 1 {
+    let modified = counts.appended + counts.merged > 0;
+    report.stdout.push(if steps.len() > 1 && !modified {
         "Next steps (your files were left untouched)".to_owned()
     } else {
         "Next steps".to_owned()
@@ -192,7 +375,29 @@ fn render_rich(results: &[FileResult], style: &Style, dir: &Path) -> Report {
     for (number, step) in steps.iter().enumerate() {
         report.stdout.extend(step_lines(number + 1, step, dir));
     }
+    let offer_merge = results
+        .iter()
+        .any(|r| is_mergeable(r.path) && matches!(r.outcome, Outcome::Skipped(Detection::Missing)));
+    if offer_merge {
+        report.stdout.push(String::new());
+        report.stdout.push(format!(
+            "  Or let maestro do the steps above: {}",
+            merge_command(dir)
+        ));
+    }
     report
+}
+
+/// `maestro add claude-tmux --merge`, carrying `--dir` when it was given.
+fn merge_command(dir: &Path) -> String {
+    if dir == Path::new(".") {
+        "maestro add claude-tmux --merge".to_owned()
+    } else {
+        format!(
+            "maestro add claude-tmux --dir {} --merge",
+            shell_word(&clean(&dir.to_string_lossy()))
+        )
+    }
 }
 
 fn step_lines(number: usize, step: &NextStep, dir: &Path) -> Vec<String> {
@@ -211,9 +416,16 @@ fn step_lines(number: usize, step: &NextStep, dir: &Path) -> Vec<String> {
             ),
             "       maestro print settings".to_owned(),
         ],
+        NextStep::ReviewSettings => vec![
+            format!(
+                "  {number}. Review {} (your values differ; left unchanged):",
+                shell_word(&in_dir(dir, SETTINGS))
+            ),
+            "       maestro print settings".to_owned(),
+        ],
         NextStep::FixFailures => vec![
-            format!("  {number}. Fix the cause above, then re-run"),
-            "     `maestro add claude-tmux`. Existing files are never changed.".to_owned(),
+            format!("  {number}. Fix the cause above, then re-run `maestro add claude-tmux`."),
+            "     Existing files are left unchanged unless you pass --merge.".to_owned(),
         ],
         NextStep::CheckTmux => {
             let text = if number == 1 {
@@ -233,12 +445,7 @@ fn in_dir(dir: &Path, path: &str) -> String {
     } else {
         dir.join(path)
     };
-    // A control character (say ESC in `--dir`) must not reach the terminal.
-    joined
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+    clean(&joined.to_string_lossy())
 }
 
 /// One POSIX shell word: bare when it is plainly safe, else single-quoted.
@@ -296,7 +503,7 @@ mod tests {
 
     #[test]
     fn skipped_line() {
-        let report = render_test(&[result("docs/x.md", Outcome::Skipped)]);
+        let report = render_test(&[result("docs/x.md", Outcome::Skipped(Detection::Missing))]);
         assert_eq!(report.stdout, ["skipped (exists): docs/x.md"]);
         assert!(report.stderr.is_empty());
     }
@@ -313,7 +520,7 @@ mod tests {
         let report = render_test(&[
             result("b", Outcome::Added),
             failed("c"),
-            result("a", Outcome::Skipped),
+            result("a", Outcome::Skipped(Detection::Missing)),
             result("d", Outcome::Added),
             failed("e"),
         ]);
@@ -326,7 +533,7 @@ mod tests {
 
     #[test]
     fn skipped_claude_md_shows_section_without_title() {
-        let report = render_test(&[result(CLAUDE_MD, Outcome::Skipped)]);
+        let report = render_test(&[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))]);
         assert_eq!(
             report.stdout,
             [
@@ -342,7 +549,7 @@ mod tests {
 
     #[test]
     fn skipped_settings_shows_whole_file() {
-        let report = render_test(&[result(SETTINGS, Outcome::Skipped)]);
+        let report = render_test(&[result(SETTINGS, Outcome::Skipped(Detection::Missing))]);
         assert_eq!(
             report.stdout,
             [
@@ -371,7 +578,7 @@ mod tests {
     fn only_the_skipped_file_gets_a_snippet() {
         let report = render_test(&[
             result(CLAUDE_MD, Outcome::Added),
-            result(SETTINGS, Outcome::Skipped),
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
         ]);
         assert!(
             report
@@ -385,9 +592,9 @@ mod tests {
     #[test]
     fn both_snippets_follow_the_file_lines_in_result_order() {
         let report = render_test(&[
-            result(CLAUDE_MD, Outcome::Skipped),
+            result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
             result("docs/x.md", Outcome::Added),
-            result(SETTINGS, Outcome::Skipped),
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
         ]);
         assert_eq!(
             &report.stdout[..3],
@@ -408,7 +615,7 @@ mod tests {
 
     #[test]
     fn skipped_file_without_a_snippet_prints_only_its_line() {
-        let report = render_test(&[result("docs/x.md", Outcome::Skipped)]);
+        let report = render_test(&[result("docs/x.md", Outcome::Skipped(Detection::Missing))]);
         assert_eq!(report.stdout.len(), 1);
     }
 
@@ -419,7 +626,7 @@ mod tests {
             contents: "plain\n",
         }];
         let report = render_with(
-            &[result(CLAUDE_MD, Outcome::Skipped)],
+            &[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))],
             &Style::plain(),
             Path::new("."),
             &files,
@@ -444,8 +651,8 @@ mod tests {
     fn real_template_snippets_are_non_empty() {
         let report = render(
             &[
-                result(CLAUDE_MD, Outcome::Skipped),
-                result(SETTINGS, Outcome::Skipped),
+                result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
+                result(SETTINGS, Outcome::Skipped(Detection::Missing)),
             ],
             &Style::plain(),
             Path::new("."),
@@ -482,7 +689,7 @@ mod tests {
     #[test]
     fn plain_render_is_the_legacy_output() {
         let report = render_test(&[
-            result(CLAUDE_MD, Outcome::Skipped),
+            result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
             result("docs/x.md", Outcome::Added),
             failed(SETTINGS),
         ]);
@@ -508,7 +715,7 @@ mod tests {
     fn rich_keeps_the_stable_substrings() {
         let report = rich(&[
             result("a", Outcome::Added),
-            result("b", Outcome::Skipped),
+            result("b", Outcome::Skipped(Detection::Missing)),
             failed("c"),
         ]);
         let has = |lines: &[String], text: &str| lines.iter().any(|l| l.contains(text));
@@ -523,7 +730,7 @@ mod tests {
     fn rich_file_lines_start_with_their_glyph() {
         let report = rich(&[
             result("a", Outcome::Added),
-            result("b", Outcome::Skipped),
+            result("b", Outcome::Skipped(Detection::Missing)),
             failed("c"),
         ]);
         let body = without_banner(&report.stdout);
@@ -546,7 +753,10 @@ mod tests {
                 "Done: 0 added, 0 skipped, 0 failed. Nothing was overwritten.",
             ),
             (
-                vec![result("a", Outcome::Skipped), result("b", Outcome::Skipped)],
+                vec![
+                    result("a", Outcome::Skipped(Detection::Missing)),
+                    result("b", Outcome::Skipped(Detection::Missing)),
+                ],
                 "Done: 0 added, 2 skipped, 0 failed. Nothing was overwritten.",
             ),
             (
@@ -566,13 +776,13 @@ mod tests {
         let none = rich(&[
             result(CLAUDE_MD, Outcome::Added),
             result(SETTINGS, Outcome::Added),
-            result("docs/x.md", Outcome::Skipped),
+            result("docs/x.md", Outcome::Skipped(Detection::Missing)),
             failed("y"),
         ]);
         assert!(none.stdout.iter().any(|l| l == "Next steps"));
         assert!(!none.stdout.iter().any(|l| l.contains("maestro print")));
 
-        let md = rich(&[result(CLAUDE_MD, Outcome::Skipped)]);
+        let md = rich(&[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))]);
         assert!(md.stdout.iter().any(|l| l == untouched));
         assert!(
             md.stdout
@@ -581,7 +791,7 @@ mod tests {
         );
         assert!(!md.stdout.iter().any(|l| l.contains("print settings")));
 
-        let settings = rich(&[result(SETTINGS, Outcome::Skipped)]);
+        let settings = rich(&[result(SETTINGS, Outcome::Skipped(Detection::Missing))]);
         assert!(settings.stdout.iter().any(|l| l == untouched));
         assert!(
             settings
@@ -595,8 +805,8 @@ mod tests {
     #[test]
     fn rich_next_steps_are_numbered_and_end_with_the_tmux_check() {
         let report = rich(&[
-            result(CLAUDE_MD, Outcome::Skipped),
-            result(SETTINGS, Outcome::Skipped),
+            result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
         ]);
         let start = report
             .stdout
@@ -612,6 +822,8 @@ mod tests {
                 "  2. Merge these keys into .claude/settings.local.json (keep yours):",
                 "       maestro print settings",
                 "  3. Then check tmux with `maestro doctor`.",
+                "",
+                "  Or let maestro do the steps above: maestro add claude-tmux --merge",
             ]
         );
     }
@@ -619,8 +831,8 @@ mod tests {
     #[test]
     fn rich_never_dumps_the_snippets() {
         let report = rich(&[
-            result(CLAUDE_MD, Outcome::Skipped),
-            result(SETTINGS, Outcome::Skipped),
+            result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
         ]);
         assert!(!report.stdout.iter().any(|l| l.contains("## Section")));
         assert!(!report.stdout.iter().any(|l| l == "{"));
@@ -666,7 +878,7 @@ mod tests {
         };
         let report = render_with(
             &[
-                result(CLAUDE_MD, Outcome::Skipped),
+                result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
                 result("a", Outcome::Added),
                 failed("c"),
             ],
@@ -689,8 +901,8 @@ mod tests {
     #[test]
     fn rich_prose_fits_in_72_columns() {
         let report = rich(&[
-            result(CLAUDE_MD, Outcome::Skipped),
-            result(SETTINGS, Outcome::Skipped),
+            result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
             result("docs/x.md", Outcome::Added),
         ]);
         for line in &report.stdout {
@@ -726,8 +938,8 @@ mod tests {
             let report = rich_in(
                 dir,
                 &[
-                    result(CLAUDE_MD, Outcome::Skipped),
-                    result(SETTINGS, Outcome::Skipped),
+                    result(CLAUDE_MD, Outcome::Skipped(Detection::Missing)),
+                    result(SETTINGS, Outcome::Skipped(Detection::Missing)),
                 ],
             );
             let has = |text: &str| report.stdout.iter().any(|l| l.contains(text));
@@ -738,9 +950,15 @@ mod tests {
 
     #[test]
     fn dot_dir_adds_no_prefix_and_escape_in_dir_is_neutralised() {
-        let report = rich_in(".", &[result(CLAUDE_MD, Outcome::Skipped)]);
+        let report = rich_in(
+            ".",
+            &[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))],
+        );
         assert!(report.stdout.iter().any(|l| l.ends_with(">> CLAUDE.md")));
-        let report = rich_in("a\x1b[31mb", &[result(CLAUDE_MD, Outcome::Skipped)]);
+        let report = rich_in(
+            "a\x1b[31mb",
+            &[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))],
+        );
         assert!(report.stdout.iter().all(|l| !l.contains('\x1b')));
     }
 
@@ -764,7 +982,7 @@ mod tests {
         for file in template::FILES {
             for style in [Style::plain(), RICH] {
                 let report = render_with(
-                    &[result(file.path, Outcome::Skipped)],
+                    &[result(file.path, Outcome::Skipped(Detection::Missing))],
                     &style,
                     Path::new("."),
                     template::FILES,
@@ -782,13 +1000,16 @@ mod tests {
 
     #[test]
     fn rich_failure_replaces_the_tmux_step_with_a_retry() {
-        let report = rich(&[result(SETTINGS, Outcome::Skipped), failed("c")]);
+        let report = rich(&[
+            result(SETTINGS, Outcome::Skipped(Detection::Missing)),
+            failed("c"),
+        ]);
         let text = report.stdout.join("\n");
         assert!(
-            text.contains("  2. Fix the cause above, then re-run\n"),
+            text.contains("  2. Fix the cause above, then re-run `maestro add claude-tmux`.\n"),
             "{text}"
         );
-        assert!(text.contains("`maestro add claude-tmux`. Existing files are never changed."));
+        assert!(text.contains("Existing files are left unchanged unless you pass --merge."));
         assert!(!text.contains("check tmux"));
         assert!(!text.contains("Check tmux"));
     }
@@ -802,11 +1023,317 @@ mod tests {
                 .iter()
                 .any(|l| l == "  1. Check tmux with `maestro doctor`.")
         );
-        let both = rich(&[result(CLAUDE_MD, Outcome::Skipped)]);
+        let both = rich(&[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))]);
         assert!(
             both.stdout
                 .iter()
                 .any(|l| l == "  2. Then check tmux with `maestro doctor`.")
+        );
+    }
+
+    // ---- --merge outcomes and detection ----
+
+    use crate::install::ManualReason;
+
+    fn conflict(keys: &[&str]) -> Outcome {
+        Outcome::Conflict(keys.iter().map(|k| (*k).to_owned()).collect())
+    }
+
+    fn present(path: &'static str) -> FileResult {
+        result(path, Outcome::Skipped(Detection::Present))
+    }
+
+    fn all_merge_outcomes() -> Vec<FileResult> {
+        vec![
+            result(CLAUDE_MD, Outcome::Appended),
+            result(SETTINGS, Outcome::Merged),
+        ]
+    }
+
+    #[test]
+    fn plain_merge_lines_are_the_stable_prefixes() {
+        let report = render_test(&all_merge_outcomes());
+        assert_eq!(
+            report.stdout,
+            ["appended: CLAUDE.md", "merged: .claude/settings.local.json"]
+        );
+        let report = render_test(&[
+            result(CLAUDE_MD, Outcome::Unchanged),
+            result(SETTINGS, Outcome::Unchanged),
+        ]);
+        assert_eq!(
+            report.stdout,
+            [
+                "unchanged: CLAUDE.md",
+                "unchanged: .claude/settings.local.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_conflict_names_keys_and_explains_by_hand() {
+        let report = render_test(&[result(SETTINGS, conflict(&["teammateMode"]))]);
+        assert_eq!(
+            report.stdout[0],
+            "conflict: .claude/settings.local.json: teammateMode is already set to a different value; left unchanged"
+        );
+        assert!(report.stdout[2].contains("Your value differs from the template"));
+        assert!(report.stdout.contains(&"{".to_owned()));
+        assert_eq!(
+            report.stdout.last().unwrap(),
+            "manual steps remain: 1 file(s) (see above)"
+        );
+        let two = render_test(&[result(SETTINGS, conflict(&["a", "env.B"]))]);
+        assert!(two.stdout[0].contains("a, env.B are already set to different values"));
+    }
+
+    #[test]
+    fn plain_manual_prints_reason_and_the_legacy_nag() {
+        let report = render_test(&[result(SETTINGS, Outcome::Manual(ManualReason::Symlink))]);
+        assert_eq!(
+            report.stdout[0],
+            "manual: .claude/settings.local.json: symlink; left unchanged"
+        );
+        assert!(report.stdout.contains(
+            &".claude/settings.local.json exists and was left unchanged. If it lacks these keys, merge:"
+                .to_owned()
+        ));
+        assert_eq!(
+            report.stdout.last().unwrap(),
+            "manual steps remain: 1 file(s) (see above)"
+        );
+    }
+
+    #[test]
+    fn no_manual_steps_line_without_conflict_or_manual() {
+        for results in [
+            all_merge_outcomes(),
+            vec![result(SETTINGS, Outcome::Skipped(Detection::Missing))],
+            vec![present(CLAUDE_MD)],
+        ] {
+            let report = render_test(&results);
+            assert!(
+                !report
+                    .stdout
+                    .iter()
+                    .any(|l| l.contains("manual steps remain"))
+            );
+        }
+    }
+
+    #[test]
+    fn plain_present_replaces_the_nag_with_one_hedged_line() {
+        let report = render_test(&[present(CLAUDE_MD), present(SETTINGS)]);
+        assert_eq!(
+            report.stdout,
+            [
+                "skipped (exists): CLAUDE.md",
+                "skipped (exists): .claude/settings.local.json",
+                "",
+                "CLAUDE.md exists and looks already configured; left unchanged.",
+                ".claude/settings.local.json exists and looks already configured; left unchanged.",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_unknown_and_missing_are_the_legacy_nag_and_never_say_configured() {
+        for detection in [Detection::Missing, Detection::Unknown] {
+            let report = render_test(&[result(CLAUDE_MD, Outcome::Skipped(detection))]);
+            let text = report.stdout.join("\n");
+            assert!(
+                text.contains("CLAUDE.md exists and was left unchanged. If it lacks this, add:")
+            );
+            assert!(!text.contains("configured"));
+            assert!(!text.contains("--merge"));
+        }
+    }
+
+    #[test]
+    fn present_docs_file_gets_no_configured_claim() {
+        let report = render_test(&[present("docs/x.md")]);
+        assert_eq!(report.stdout, ["skipped (exists): docs/x.md"]);
+        let rich = rich(&[present("docs/x.md")]);
+        assert!(!rich.stdout.join("\n").contains("configured"));
+    }
+
+    #[test]
+    fn plain_never_has_escape_codes_for_merge_outcomes() {
+        let report = render_test(&[
+            result(CLAUDE_MD, Outcome::Appended),
+            result(SETTINGS, conflict(&["k"])),
+        ]);
+        assert!(!report.stdout.join("").contains('\x1b'));
+    }
+
+    #[test]
+    fn failed_text_has_control_characters_neutralised() {
+        let report = render_test(&[result(
+            "a",
+            Outcome::Failed(io::Error::other("bad \x1b[2J dir")),
+        )]);
+        assert_eq!(report.stderr, ["failed: a: bad ?[2J dir"]);
+        let rich = rich(&[result(
+            "a",
+            Outcome::Failed(io::Error::other("bad \x1b[2J dir")),
+        )]);
+        assert!(!rich.stderr.join("").contains('\x1b'));
+    }
+
+    #[test]
+    fn rich_second_run_notes_configured_and_keeps_the_legacy_summary() {
+        let report = rich(&[
+            present(CLAUDE_MD),
+            present(SETTINGS),
+            result("docs/x.md", Outcome::Skipped(Detection::Unknown)),
+        ]);
+        let lines = without_banner(&report.stdout);
+        assert_eq!(
+            lines,
+            [
+                "- skipped (exists): CLAUDE.md",
+                "    left unchanged; looks already configured",
+                "- skipped (exists): .claude/settings.local.json",
+                "    left unchanged; looks already configured",
+                "- skipped (exists): docs/x.md",
+                "    left unchanged",
+                "",
+                "Done: 0 added, 3 skipped, 0 failed. Nothing was overwritten.",
+                "",
+                "Next steps",
+                "  1. Check tmux with `maestro doctor`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_merge_success_summary_is_truthful() {
+        let mut results = all_merge_outcomes();
+        results.push(result("docs/x.md", Outcome::Added));
+        let report = rich(&results);
+        let text = report.stdout.join("\n");
+        assert!(text.contains(
+            "+ appended: CLAUDE.md\n    maestro section added at the end; existing text untouched"
+        ));
+        assert!(text.contains("+ merged: .claude/settings.local.json\n    added the missing keys, kept yours; file was reformatted"));
+        assert!(text.contains(
+            "Done: 1 added, 1 appended, 1 merged, 0 skipped, 0 failed.\nYour existing values were kept; the merged file was reformatted."
+        ));
+        assert!(!text.contains("Nothing was overwritten"));
+        assert!(text.contains("\nNext steps\n  1. Check tmux with `maestro doctor`."));
+        assert!(!text.contains("left untouched"));
+    }
+
+    #[test]
+    fn rich_append_only_keeps_nothing_overwritten_which_is_true() {
+        let report = rich(&[result(CLAUDE_MD, Outcome::Appended)]);
+        assert!(
+            report
+                .stdout
+                .iter()
+                .any(|l| l.ends_with("Nothing was overwritten."))
+        );
+        assert!(report.stdout.iter().any(|l| l.contains("1 appended")));
+    }
+
+    #[test]
+    fn rich_second_merge_run_shows_unchanged() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Unchanged),
+            result(SETTINGS, Outcome::Unchanged),
+        ]);
+        let text = report.stdout.join("\n");
+        assert!(
+            text.contains("- unchanged: CLAUDE.md\n    looks already configured; nothing to do")
+        );
+        assert!(
+            text.contains(
+                "Done: 0 added, 2 unchanged, 0 skipped, 0 failed. Nothing was overwritten."
+            )
+        );
+        assert!(text.contains("\nNext steps\n  1. Check tmux"));
+    }
+
+    #[test]
+    fn rich_conflict_warns_and_asks_for_a_review() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Appended),
+            result(SETTINGS, conflict(&["teammateMode"])),
+        ]);
+        let lines = without_banner(&report.stdout);
+        assert_eq!(
+            lines,
+            [
+                "+ appended: CLAUDE.md",
+                "    maestro section added at the end; existing text untouched",
+                "! conflict: .claude/settings.local.json",
+                "    teammateMode is already set to a different value; left unchanged",
+                "",
+                "Done: 0 added, 1 appended, 1 conflict, 0 skipped, 0 failed. Nothing was overwritten.",
+                "",
+                "Next steps",
+                "  1. Review .claude/settings.local.json (your values differ; left unchanged):",
+                "       maestro print settings",
+                "  2. Then check tmux with `maestro doctor`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn rich_manual_fallback_gives_the_manual_step() {
+        let report = rich(&[
+            result(CLAUDE_MD, Outcome::Unchanged),
+            result(SETTINGS, Outcome::Manual(ManualReason::NotUtf8)),
+        ]);
+        let text = report.stdout.join("\n");
+        assert!(text.contains("! manual: .claude/settings.local.json\n    not merged (not valid UTF-8); left unchanged"));
+        assert!(text.contains("1 manual"));
+        assert!(
+            text.contains("  1. Merge these keys into .claude/settings.local.json (keep yours):")
+        );
+        assert!(!text.contains("claude-md >>"));
+        assert!(!text.contains("Or let maestro"));
+    }
+
+    #[test]
+    fn rich_mixed_run_shows_every_count_and_stderr_failure() {
+        let report = rich(&[result(CLAUDE_MD, Outcome::Appended), failed(SETTINGS)]);
+        assert!(report.stdout.iter().any(|l| l.starts_with(
+            "Done: 0 added, 1 appended, 0 skipped, 1 failed. Nothing was overwritten."
+        )));
+        assert_eq!(report.stderr, [format!("x failed: {SETTINGS}: boom")]);
+        assert!(report.stdout.join("\n").contains("Fix the cause above"));
+    }
+
+    #[test]
+    fn rich_offers_merge_only_for_detected_missing_and_quotes_dir() {
+        let report = rich_in(
+            "it's here",
+            &[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))],
+        );
+        assert_eq!(
+            report.stdout.last().unwrap(),
+            "  Or let maestro do the steps above: maestro add claude-tmux --dir 'it'\\''s here' --merge"
+        );
+        for detection in [Detection::Unknown, Detection::Present] {
+            let report = rich(&[result(CLAUDE_MD, Outcome::Skipped(detection))]);
+            assert!(!report.stdout.join("\n").contains("Or let maestro"));
+        }
+        let hostile = rich_in(
+            "a\x1b[31m",
+            &[result(CLAUDE_MD, Outcome::Skipped(Detection::Missing))],
+        );
+        assert!(!hostile.stdout.join("").contains('\x1b'));
+    }
+
+    #[test]
+    fn warn_glyph_is_used_for_conflict_and_manual() {
+        let report = rich(&[result(SETTINGS, conflict(&["k"]))]);
+        assert!(
+            report
+                .stdout
+                .iter()
+                .any(|l| l == "! conflict: .claude/settings.local.json")
         );
     }
 }

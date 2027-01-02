@@ -411,6 +411,14 @@ fn piped_add_golden_first_and_second_run() {
         "{second}"
     );
     assert!(!second.contains(ESC), "{second:?}");
+    // Files maestro wrote itself look configured: no nag, no `--merge` tip.
+    assert_eq!(
+        second.matches("looks already configured").count(),
+        2,
+        "{second}"
+    );
+    assert!(!second.contains("If it lacks"), "{second}");
+    assert!(!second.contains("--merge"), "{second}");
 }
 
 #[test]
@@ -498,11 +506,37 @@ fn color_always_second_run_keeps_skipped_lines_and_print_next_steps() {
         );
     }
     assert!(!rest.contains("added:"), "{rest}");
+    // Our own files look configured, so nothing is left to do by hand.
+    assert!(rest.contains("looks already configured"), "{rest}");
+    assert!(!rest.contains("maestro print"), "{rest}");
+    assert!(rest.contains("Check tmux with `maestro doctor`"), "{rest}");
+}
+
+/// Foreign files (no maestro section, no keys) keep the manual `print` steps.
+#[test]
+fn color_always_foreign_files_keep_the_print_next_steps() {
+    let dir = TempDir::new();
+    seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+    seed(dir.path(), ".claude/settings.local.json", b"{}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+        .args(["add", "claude-tmux", "--color", "always"])
+        .current_dir(dir.path())
+        .env_remove("NO_COLOR")
+        .env_remove("TERM")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    let rest = after_banner(&stdout);
     assert!(
         rest.contains("maestro print claude-md >> CLAUDE.md"),
         "{rest}"
     );
     assert!(rest.contains("maestro print settings"), "{rest}");
+    assert!(rest.contains("--merge"), "{rest}");
+    assert_eq!(read(dir.path(), "CLAUDE.md"), b"# Mine\n");
 }
 
 #[test]
@@ -713,7 +747,13 @@ fn color_always_next_steps_carry_the_dir_and_quote_it_only_when_needed() {
                 .output()
                 .unwrap()
         };
-        maestro_in_parent(&[]);
+        // Foreign files: our own would look configured and drop the steps.
+        seed(&parent.path().join(name), "CLAUDE.md", b"# Mine\n");
+        seed(
+            &parent.path().join(name),
+            ".claude/settings.local.json",
+            b"{}",
+        );
 
         let output = maestro_in_parent(&["--color", "always"]);
 
@@ -721,4 +761,745 @@ fn color_always_next_steps_carry_the_dir_and_quote_it_only_when_needed() {
         let stdout = text(&output.stdout);
         assert!(stdout.contains(expected), "{name}: {stdout}");
     }
+}
+
+// ---- detection and `--merge` ---------------------------------------------
+
+const SETTINGS_PATH: &str = ".claude/settings.local.json";
+
+fn seed(dir: &Path, relative: &str, bytes: &[u8]) {
+    let path = dir.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn read(dir: &Path, relative: &str) -> Vec<u8> {
+    fs::read(dir.join(relative)).unwrap()
+}
+
+/// Every file under `dir` with its bytes, keyed by relative path.
+fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let key = path.strip_prefix(root).unwrap().display().to_string();
+                out.insert(key, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// The exact heading line, read from the template so the tests never copy it.
+fn heading() -> String {
+    template_file("CLAUDE.md")
+        .lines()
+        .find(|line| line.starts_with("## "))
+        .unwrap()
+        .to_owned()
+}
+
+/// Output of `add` for a merge run, plain (piped) style.
+fn merge(dir: &Path) -> Output {
+    run(&add_args(dir, &["--merge"]))
+}
+
+fn assert_no_sentinel(output: &Output, sentinels: &[&str]) {
+    for stream in [text(&output.stdout), text(&output.stderr)] {
+        for sentinel in sentinels {
+            assert!(!stream.contains(sentinel), "{sentinel} leaked: {stream}");
+        }
+    }
+}
+
+const SETTINGS_MERGED_INTO_MODEL: &str = "{\n  \"model\": \"x\",\n  \"teammateMode\": \"tmux\",\n  \"env\": {\n    \"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\": \"1\"\n  }\n}\n";
+
+// -- detection: read-only by default --
+
+#[test]
+fn detection_never_modifies_files_in_any_mode() {
+    let variants: [(&[u8], &[u8]); 4] = [
+        (b"# Mine\n", b"{}"),
+        (b"\xff\xfe bad utf8", b"not json"),
+        (b"", b"[1, 2]"),
+        (b"# Mine\n", br#"{"teammateMode":"auto"}"#),
+    ];
+    for (claude_md, settings) in variants {
+        for extra in [
+            &[][..],
+            &["--color", "always"][..],
+            &["--color", "never"][..],
+        ] {
+            let dir = TempDir::new();
+            seed(dir.path(), "CLAUDE.md", claude_md);
+            seed(dir.path(), SETTINGS_PATH, settings);
+            // A timestamp in the past makes any rewrite visible.
+            let past =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            for file in ["CLAUDE.md", SETTINGS_PATH] {
+                let handle = fs::OpenOptions::new()
+                    .write(true)
+                    .open(dir.path().join(file))
+                    .unwrap();
+                handle.set_modified(past).unwrap();
+            }
+
+            let output = run(&add_args(dir.path(), extra));
+
+            assert_eq!(output.status.code(), Some(0), "{extra:?}");
+            assert_eq!(read(dir.path(), "CLAUDE.md"), claude_md);
+            assert_eq!(read(dir.path(), SETTINGS_PATH), settings);
+            for file in ["CLAUDE.md", SETTINGS_PATH] {
+                let modified = fs::metadata(dir.path().join(file))
+                    .unwrap()
+                    .modified()
+                    .unwrap();
+                assert_eq!(modified, past, "{file} was touched");
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_second_run_on_own_files_says_they_look_configured() {
+    let dir = TempDir::new();
+    run(&add_args(dir.path(), &[]));
+
+    let second = text(&run(&add_args(dir.path(), &[])).stdout);
+
+    assert!(
+        second.starts_with(
+            "skipped (exists): CLAUDE.md\nskipped (exists): .claude/settings.local.json\nskipped (exists): docs/agent-teams/README.md\n"
+        ),
+        "{second}"
+    );
+    assert_eq!(
+        second.matches("looks already configured").count(),
+        2,
+        "{second}"
+    );
+    assert!(!second.contains("If it lacks"), "{second}");
+    assert!(!second.contains("--merge"), "{second}");
+}
+
+#[test]
+fn plain_foreign_files_keep_the_legacy_nag_unchanged() {
+    let dir = TempDir::new();
+    seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+    seed(dir.path(), SETTINGS_PATH, b"{}");
+
+    let output = run(&add_args(dir.path(), &[]));
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("skipped (exists): CLAUDE.md\n"), "{stdout}");
+    assert!(
+        stdout.contains("CLAUDE.md exists and was left unchanged. If it lacks this, add:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(".claude/settings.local.json exists and was left unchanged. If it lacks these keys, merge:"),
+        "{stdout}"
+    );
+    // Plain non-merge output stays byte-identical to the legacy text: no tip.
+    assert!(!stdout.contains("--merge"), "{stdout}");
+    assert!(!stdout.contains("looks already configured"), "{stdout}");
+}
+
+#[test]
+fn rich_present_files_drop_the_print_steps() {
+    let dir = TempDir::new();
+    seed(
+        dir.path(),
+        "CLAUDE.md",
+        format!("# Mine\n\n{}\nbody\n", heading()).as_bytes(),
+    );
+    seed(
+        dir.path(),
+        SETTINGS_PATH,
+        br#"{"teammateMode":"tmux","env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1","X":"y"},"z":1}"#,
+    );
+
+    let output = run(&add_args(dir.path(), &["--color", "always"]));
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    let rest = after_banner(&stdout);
+    assert!(rest.contains("looks already configured"), "{rest}");
+    assert!(!rest.contains("maestro print"), "{rest}");
+    assert!(rest.contains("Check tmux with `maestro doctor`"), "{rest}");
+}
+
+/// Hedged detection: anything short of the exact heading line or exact values
+/// is not "configured", so the manual steps stay.
+#[test]
+fn near_misses_are_not_configured() {
+    let heading = heading();
+    let claude_variants = [
+        format!("  {heading}\n"),
+        format!("{heading} extra\n"),
+        format!("```\n{heading}\n```\n"),
+        format!("x{heading}\n"),
+    ];
+    for content in claude_variants {
+        let dir = TempDir::new();
+        seed(dir.path(), "CLAUDE.md", content.as_bytes());
+        let stdout = text(&run(&add_args(dir.path(), &[])).stdout);
+        assert!(
+            stdout.contains("CLAUDE.md exists and was left unchanged"),
+            "{content:?}: {stdout}"
+        );
+    }
+    let settings_variants = [
+        r#"{"teammateMode":"tmux"}"#,
+        r#"{"env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1"}}"#,
+        r#"{"teammateMode":"auto","env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"1"}}"#,
+        r#"{"teammateMode":"tmux","env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":1}}"#,
+        r#"{"teammateMode":"tmux","env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"0"}}"#,
+    ];
+    for content in settings_variants {
+        let dir = TempDir::new();
+        seed(dir.path(), SETTINGS_PATH, content.as_bytes());
+        let stdout = text(&run(&add_args(dir.path(), &[])).stdout);
+        assert!(
+            stdout.contains("settings.local.json exists and was left unchanged"),
+            "{content}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn unknown_files_are_treated_as_missing_for_output_and_left_alone() {
+    let too_big = vec![b'a'; 1024 * 1024 + 1];
+    let cases: [(&[u8], &[u8]); 3] = [
+        (b"\xff\xfe\xfd", b"\xff"),
+        (&too_big, b"{\"broken\": "),
+        (b"# ok\n", b"[1, 2, 3]"),
+    ];
+    for (claude_md, settings) in cases {
+        let dir = TempDir::new();
+        seed(dir.path(), "CLAUDE.md", claude_md);
+        seed(dir.path(), SETTINGS_PATH, settings);
+
+        let output = run(&add_args(dir.path(), &[]));
+
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = text(&output.stdout);
+        assert!(!stdout.contains("looks already configured"), "{stdout}");
+        assert_eq!(read(dir.path(), "CLAUDE.md"), claude_md);
+        assert_eq!(read(dir.path(), SETTINGS_PATH), settings);
+    }
+}
+
+/// A heading that sits beyond the 1 MiB read cap cannot be seen; `--merge`
+/// must not guess and append a second copy.
+#[test]
+fn merge_leaves_unknown_files_untouched() {
+    let mut big = vec![b'a'; 1024 * 1024];
+    big.extend_from_slice(format!("\n{}\n", heading()).as_bytes());
+    let cases: [(&[u8], &[u8]); 3] = [
+        (&big, b"not json"),
+        (b"\xff\xfe\xfd", b"[1]"),
+        (b"\xc3\x28", b"{\"a\": 1,}"),
+    ];
+    for (claude_md, settings) in cases {
+        let dir = TempDir::new();
+        seed(dir.path(), "CLAUDE.md", claude_md);
+        seed(dir.path(), SETTINGS_PATH, settings);
+
+        let output = merge(dir.path());
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(read(dir.path(), "CLAUDE.md"), claude_md);
+        assert_eq!(read(dir.path(), SETTINGS_PATH), settings);
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains("manual: CLAUDE.md:"), "{stdout}");
+        assert!(
+            stdout.contains("manual: .claude/settings.local.json:"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("appended:") && !stdout.contains("merged:"),
+            "{stdout}"
+        );
+    }
+}
+
+// -- --merge: CLAUDE.md --
+
+#[test]
+fn merge_appends_the_section_and_keeps_every_existing_byte() {
+    let dir = TempDir::new();
+    let mine = "# Mine\n\nKeep this.\n";
+    seed(dir.path(), "CLAUDE.md", mine.as_bytes());
+
+    let output = merge(dir.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("appended: CLAUDE.md\n"), "{stdout}");
+    let result = text(&read(dir.path(), "CLAUDE.md"));
+    assert_eq!(result, format!("{mine}{}", expected_claude_md_print()));
+    assert_eq!(result.matches(&heading()).count(), 1);
+}
+
+#[test]
+fn merge_claude_md_is_idempotent() {
+    let dir = TempDir::new();
+    seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+    merge(dir.path());
+    let after_first = tree(dir.path());
+
+    let second = merge(dir.path());
+
+    assert_eq!(second.status.code(), Some(0));
+    let stdout = text(&second.stdout);
+    assert!(stdout.contains("unchanged: CLAUDE.md\n"), "{stdout}");
+    assert!(!stdout.contains("appended:"), "{stdout}");
+    assert_eq!(tree(dir.path()), after_first);
+}
+
+/// (existing bytes, separator the append must add before the section)
+#[test]
+fn merge_claude_md_separators_and_line_endings() {
+    let section_lf = expected_claude_md_print(); // "\n" + section + "\n"
+    let section = section_lf.trim_start_matches('\n');
+    let crlf_section = section.replace('\n', "\r\n");
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (b"".to_vec(), section.as_bytes().to_vec()),
+        (b"abc".to_vec(), format!("\n\n{section}").into_bytes()),
+        (b"abc\n".to_vec(), format!("\n{section}").into_bytes()),
+        (b"abc\n\n".to_vec(), section.as_bytes().to_vec()),
+        (
+            b"abc\r\n".to_vec(),
+            format!("\r\n{crlf_section}").into_bytes(),
+        ),
+        (b"a\r\nb\n".to_vec(), format!("\n{section}").into_bytes()),
+        (
+            b"\xef\xbb\xbf# bom\n".to_vec(),
+            format!("\n{section}").into_bytes(),
+        ),
+    ];
+    for (existing, suffix) in cases {
+        let dir = TempDir::new();
+        seed(dir.path(), "CLAUDE.md", &existing);
+
+        let output = merge(dir.path());
+
+        assert_eq!(output.status.code(), Some(0), "{existing:?}");
+        let mut expected = existing.clone();
+        expected.extend_from_slice(&suffix);
+        assert_eq!(read(dir.path(), "CLAUDE.md"), expected, "{existing:?}");
+        // Second run changes nothing.
+        let before = read(dir.path(), "CLAUDE.md");
+        merge(dir.path());
+        assert_eq!(read(dir.path(), "CLAUDE.md"), before, "{existing:?}");
+    }
+}
+
+// -- --merge: settings --
+
+#[test]
+fn merge_settings_inserts_only_the_missing_keys_in_order() {
+    let dir = TempDir::new();
+    seed(dir.path(), SETTINGS_PATH, br#"{"model":"x"}"#);
+
+    let output = merge(dir.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("merged: .claude/settings.local.json\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        text(&read(dir.path(), SETTINGS_PATH)),
+        SETTINGS_MERGED_INTO_MODEL
+    );
+}
+
+#[test]
+fn merge_settings_adds_the_flag_inside_an_existing_env() {
+    let dir = TempDir::new();
+    seed(dir.path(), SETTINGS_PATH, br#"{"env":{"A":"b"}}"#);
+
+    merge(dir.path());
+
+    assert_eq!(
+        text(&read(dir.path(), SETTINGS_PATH)),
+        "{\n  \"env\": {\n    \"A\": \"b\",\n    \"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\": \"1\"\n  },\n  \"teammateMode\": \"tmux\"\n}\n"
+    );
+}
+
+#[test]
+fn merge_settings_on_an_empty_or_blank_file_writes_the_template() {
+    for content in [&b""[..], b"  \n", b"{}"] {
+        let dir = TempDir::new();
+        seed(dir.path(), SETTINGS_PATH, content);
+
+        merge(dir.path());
+
+        assert_eq!(
+            text(&read(dir.path(), SETTINGS_PATH)),
+            template_file(SETTINGS_PATH),
+            "{content:?}"
+        );
+    }
+}
+
+#[test]
+fn merge_settings_is_idempotent_and_reports_unchanged() {
+    let dir = TempDir::new();
+    seed(dir.path(), SETTINGS_PATH, br#"{"model":"x"}"#);
+    merge(dir.path());
+    let after_first = tree(dir.path());
+
+    let second = merge(dir.path());
+
+    assert_eq!(second.status.code(), Some(0));
+    let stdout = text(&second.stdout);
+    assert!(
+        stdout.contains("unchanged: .claude/settings.local.json\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("merged:"), "{stdout}");
+    assert_eq!(tree(dir.path()), after_first);
+}
+
+#[test]
+fn merge_settings_conflict_leaves_the_file_and_shows_manual_steps() {
+    let cases = [
+        (r#"{"teammateMode":"in-process"}"#, "teammateMode"),
+        (
+            r#"{"teammateMode":"tmux","env":{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"0"}}"#,
+            "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+        ),
+        (r#"{"env":"text"}"#, "env"),
+    ];
+    for (content, key) in cases {
+        let dir = TempDir::new();
+        seed(dir.path(), SETTINGS_PATH, content.as_bytes());
+
+        let output = merge(dir.path());
+
+        assert_eq!(output.status.code(), Some(0), "{content}");
+        assert_eq!(read(dir.path(), SETTINGS_PATH), content.as_bytes());
+        let stdout = text(&output.stdout);
+        assert!(
+            stdout.contains("conflict: .claude/settings.local.json:"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(key), "{stdout}");
+        assert!(!stdout.contains("merged:"), "{stdout}");
+
+        let rich = text(&run(&add_args(dir.path(), &["--merge", "--color", "always"])).stdout);
+        assert!(
+            rich.contains("conflict: .claude/settings.local.json"),
+            "{rich}"
+        );
+        assert!(rich.contains("maestro print settings"), "{rich}");
+    }
+}
+
+#[test]
+fn merge_settings_falls_back_to_manual_steps_for_unsupported_files() {
+    let cases = [
+        "// c\n{}",
+        r#"{"a":1,}"#,
+        "[1]",
+        "null",
+        r#"{"a":1,"a":2}"#,
+        r#"{"f":1E2}"#,
+        "\u{feff}{}",
+        "not json",
+    ];
+    for content in cases {
+        let dir = TempDir::new();
+        seed(dir.path(), SETTINGS_PATH, content.as_bytes());
+
+        let output = merge(dir.path());
+
+        assert_eq!(output.status.code(), Some(0), "{content:?}");
+        assert_eq!(
+            read(dir.path(), SETTINGS_PATH),
+            content.as_bytes(),
+            "{content:?}"
+        );
+        let stdout = text(&output.stdout);
+        assert!(
+            stdout.contains("manual: .claude/settings.local.json:"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("maestro print") || stdout.contains("If it lacks these keys"),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn merge_settings_keeps_the_mode_and_leaves_no_temp_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    seed(dir.path(), SETTINGS_PATH, br#"{"model":"x"}"#);
+    let path = dir.path().join(SETTINGS_PATH);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names(&dir.path().join(".claude"));
+
+    let output = merge(dir.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(names(&dir.path().join(".claude")), before);
+}
+
+// -- --merge: whole runs --
+
+#[test]
+fn merge_on_a_fresh_dir_equals_a_plain_add() {
+    let plain_dir = TempDir::new();
+    let merge_dir = TempDir::new();
+
+    let plain = run(&add_args(plain_dir.path(), &[]));
+    let merged = merge(merge_dir.path());
+
+    assert_eq!(merged.stdout, plain.stdout);
+    assert_eq!(merged.stderr, plain.stderr);
+    assert_eq!(tree(merge_dir.path()), tree(plain_dir.path()));
+}
+
+#[test]
+fn merge_never_touches_the_docs_readme() {
+    let dir = TempDir::new();
+    seed(dir.path(), "docs/agent-teams/README.md", b"mine");
+
+    let output = merge(dir.path());
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(text(&output.stdout).contains("skipped (exists): docs/agent-teams/README.md"));
+    assert_eq!(read(dir.path(), "docs/agent-teams/README.md"), b"mine");
+}
+
+#[test]
+fn merge_still_fails_with_exit_1_when_a_file_cannot_be_written() {
+    let dir = TempDir::new();
+    fs::write(dir.path().join("docs"), "mine").unwrap();
+    seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+
+    let output = merge(dir.path());
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("failed:"));
+    assert!(text(&output.stdout).contains("appended: CLAUDE.md"));
+    assert_eq!(fs::read_to_string(dir.path().join("docs")).unwrap(), "mine");
+}
+
+#[test]
+fn merge_rich_summary_counts_and_stays_truthful() {
+    let dir = TempDir::new();
+    seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+    seed(dir.path(), SETTINGS_PATH, br#"{"model":"x"}"#);
+
+    let output = run(&add_args(dir.path(), &["--merge", "--color", "always"]));
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.is_ascii(), "{stdout}");
+    let rest = after_banner(&stdout);
+    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(rest.contains("appended: CLAUDE.md"), "{rest}");
+    assert!(
+        rest.contains("merged: .claude/settings.local.json"),
+        "{rest}"
+    );
+    assert!(rest.contains("1 appended"), "{rest}");
+    assert!(rest.contains("1 merged"), "{rest}");
+    assert!(!rest.contains("Nothing was overwritten."), "{rest}");
+    assert!(!rest.contains("maestro print"), "{rest}");
+    for line in rest.lines() {
+        assert!(line.len() <= 72, "{line:?}");
+    }
+}
+
+#[test]
+fn merge_color_never_and_no_color_match_piped_bytes() {
+    let setup = |dir: &Path| {
+        seed(dir, "CLAUDE.md", b"# Mine\n");
+        seed(dir, SETTINGS_PATH, br#"{"teammateMode":"auto"}"#);
+    };
+    let baseline_dir = TempDir::new();
+    setup(baseline_dir.path());
+    let baseline = merge(baseline_dir.path());
+
+    let never_dir = TempDir::new();
+    setup(never_dir.path());
+    let never = run(&add_args(
+        never_dir.path(),
+        &["--merge", "--color", "never"],
+    ));
+    assert_eq!(never.stdout, baseline.stdout);
+    assert_eq!(never.stderr, baseline.stderr);
+
+    for (name, value) in [("NO_COLOR", "1"), ("TERM", "dumb")] {
+        let dir = TempDir::new();
+        setup(dir.path());
+        let output = Command::new(env!("CARGO_BIN_EXE_maestro"))
+            .args(add_args(dir.path(), &["--merge"]))
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert_eq!(output.stdout, baseline.stdout, "{name}");
+        assert_eq!(output.stderr, baseline.stderr, "{name}");
+    }
+}
+
+// -- usage --
+
+#[test]
+fn merge_flag_is_only_valid_once_and_only_with_add() {
+    let cases: [&[&str]; 4] = [
+        &["doctor", "--merge"],
+        &["print", "--merge", "claude-md"],
+        &["add", "claude-tmux", "--merge", "--merge"],
+        &["add", "claude-tmux", "--merg"],
+    ];
+    for args in cases {
+        let dir_before = TempDir::new();
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(stderr.starts_with("maestro:"), "{args:?}: {stderr}");
+        assert!(stderr.contains("usage:"), "{args:?}: {stderr}");
+        assert!(tree(dir_before.path()).is_empty());
+    }
+}
+
+#[test]
+fn merge_flag_works_in_any_position() {
+    let positions: [Vec<&str>; 3] = [
+        vec!["add", "claude-tmux", "--merge", "--dir", "D"],
+        vec!["add", "claude-tmux", "--dir", "D", "--merge"],
+        vec!["add", "--merge", "claude-tmux", "--dir", "D"],
+    ];
+    for template in positions {
+        let dir = TempDir::new();
+        seed(dir.path(), "CLAUDE.md", b"# Mine\n");
+        let args: Vec<&str> = template
+            .iter()
+            .map(|a| {
+                if *a == "D" {
+                    dir.path().to_str().unwrap()
+                } else {
+                    *a
+                }
+            })
+            .collect();
+
+        let output = run(&args);
+
+        assert_eq!(output.status.code(), Some(0), "{template:?}");
+        assert!(
+            text(&output.stdout).contains("appended: CLAUDE.md"),
+            "{template:?}"
+        );
+    }
+}
+
+// -- privacy: file contents never reach the output --
+
+#[test]
+fn file_contents_and_values_never_reach_stdout_or_stderr() {
+    const CONTENT: &str = "SENTINEL_CONTENT_7f3a";
+    const VALUE: &str = "SENTINEL_VALUE_2b8e";
+    let big = format!("{CONTENT}{}", "a".repeat(1024 * 1024));
+    let fixtures: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        // Missing heading, conflicting value, secret key.
+        (
+            format!("# {CONTENT}\n").into_bytes(),
+            format!(r#"{{"secret":"{CONTENT}","teammateMode":"{VALUE}"}}"#).into_bytes(),
+        ),
+        (
+            format!("{}\n{CONTENT}\n", heading()).into_bytes(),
+            format!(r#"{{"teammateMode":"tmux","env":{{"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS":"{VALUE}"}}}}"#)
+                .into_bytes(),
+        ),
+        // Broken JSON, comments, duplicate keys, invalid UTF-8, too big.
+        (
+            CONTENT.as_bytes().to_vec(),
+            format!(r#"{{"a": "{CONTENT}", "#).into_bytes(),
+        ),
+        (
+            big.into_bytes(),
+            format!("// {CONTENT}\n{{}}").into_bytes(),
+        ),
+        (
+            [b"\xff".as_slice(), CONTENT.as_bytes()].concat(),
+            format!(r#"{{"k":"{CONTENT}","k":"{VALUE}"}}"#).into_bytes(),
+        ),
+        (
+            b"x".to_vec(),
+            [CONTENT.as_bytes(), b"\xff"].concat(),
+        ),
+    ];
+    let modes: [&[&str]; 4] = [
+        &[],
+        &["--merge"],
+        &["--color", "always"],
+        &["--merge", "--color", "always"],
+    ];
+    for (claude_md, settings) in &fixtures {
+        for extra in modes {
+            let dir = TempDir::new();
+            seed(dir.path(), "CLAUDE.md", claude_md);
+            seed(dir.path(), SETTINGS_PATH, settings);
+
+            let output = run(&add_args(dir.path(), extra));
+
+            assert_eq!(output.status.code(), Some(0), "{extra:?}");
+            assert_no_sentinel(&output, &[CONTENT, VALUE]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_directory_failure_never_leaks_contents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new();
+    seed(
+        dir.path(),
+        SETTINGS_PATH,
+        br#"{"secret":"SENTINEL_RO_91c4"}"#,
+    );
+    let claude_dir = dir.path().join(".claude");
+    fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = merge(dir.path());
+
+    fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // Root ignores directory permissions; the invariant still holds either way.
+    assert_no_sentinel(&output, &["SENTINEL_RO_91c4"]);
+    assert!(matches!(output.status.code(), Some(0) | Some(1)));
+    assert!(fs::read_dir(&claude_dir).unwrap().count() <= 1 || output.status.code() == Some(0));
 }

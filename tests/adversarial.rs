@@ -1137,3 +1137,27 @@ fn a_refused_merge_does_not_suggest_running_merge_again() {
     );
     assert_eq!(fs::read(&real).unwrap(), b"# mine\n");
 }
+
+/// Writes fail after the file is created (file-size limit of zero, with the
+/// signal that would kill the process ignored). The empty file maestro just
+/// created must be removed, and the run must say so instead of hanging or
+/// claiming success.
+#[test]
+fn a_failed_write_leaves_no_partial_file_behind() {
+    let dir = TempDir::new();
+    let script = format!(
+        "trap '' XFSZ; ulimit -f 0; exec '{}' add claude-tmux --dir '{}'",
+        env!("CARGO_BIN_EXE_maestro"),
+        dir.path().display()
+    );
+
+    let output = Command::new("sh").args(["-c", &script]).output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for file in [CLAUDE_MD, SETTINGS, README] {
+        assert!(stderr.contains(&format!("failed: {file}")), "{stderr}");
+        assert!(!dir.join(file).exists(), "{file} was left behind");
+    }
+    assert!(!stderr.contains("partial file"), "{stderr}");
+}

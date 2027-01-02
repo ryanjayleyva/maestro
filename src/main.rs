@@ -10,6 +10,7 @@ mod template;
 use cli::{ColorChoice, Command, Parsed};
 use error::Error;
 use install::Outcome;
+use std::ffi::OsStr;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ struct Terminal {
 
 impl Terminal {
     fn read() -> Terminal {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let no_color = no_color_requested(std::env::var_os("NO_COLOR").as_deref());
         let term_is_dumb = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
         // Legacy Windows consoles do not render escape codes; Windows Terminal sets WT_SESSION.
         let legacy_windows = cfg!(windows) && std::env::var_os("WT_SESSION").is_none();
@@ -46,6 +47,11 @@ impl Terminal {
     fn stderr_style(&self, choice: ColorChoice) -> Style {
         Style::detect(choice, self.stderr_is_tty, self.no_color, self.no_ansi)
     }
+}
+
+/// `NO_COLOR` counts only when it is set to something (no-color.org).
+fn no_color_requested(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty())
 }
 
 fn main() -> ExitCode {
@@ -225,6 +231,13 @@ mod tests {
         );
         assert!(hint(&Error::Usage("x".to_owned())).is_none());
         assert_eq!(error_lines(&Error::Usage("x".to_owned()), &RICH).len(), 1);
+    }
+
+    #[test]
+    fn only_a_non_empty_no_color_disables_color() {
+        assert!(!no_color_requested(None));
+        assert!(!no_color_requested(Some(OsStr::new(""))));
+        assert!(no_color_requested(Some(OsStr::new("1"))));
     }
 
     #[test]

@@ -168,6 +168,17 @@ mod tests {
     // ---- CLAUDE.md detection
 
     #[test]
+    fn two_backticks_are_not_a_fence() {
+        assert!(is_configured(&format!("``\n{}\n", heading())));
+    }
+
+    #[test]
+    fn a_closing_fence_with_trailing_text_keeps_the_fence_open() {
+        let text = format!("```\n``` not a close\n{}\n```\n", heading());
+        assert!(!is_configured(&text));
+    }
+
+    #[test]
     fn heading_must_be_a_whole_line() {
         let h = heading();
         let present = [

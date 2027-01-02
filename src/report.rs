@@ -1023,6 +1023,17 @@ mod tests {
     }
 
     #[test]
+    fn rich_merge_command_carries_the_dir_and_quotes_it_only_when_needed() {
+        let skipped = [result(CLAUDE_MD, Outcome::Skipped { configured: false })];
+        let text = |dir: &str| rich_in(dir, &skipped).stdout.join("\n");
+
+        assert!(text(".").ends_with("       maestro add claude-tmux --merge"));
+        assert!(!text(".").contains("--dir"));
+        assert!(text("proj").contains("maestro add claude-tmux --dir proj --merge"));
+        assert!(text("my proj").contains("maestro add claude-tmux --dir 'my proj' --merge"));
+    }
+
+    #[test]
     fn rich_merge_hint_is_only_offered_when_merge_was_not_tried() {
         let hint = "Or let maestro append";
         let text = |outcome| rich(&[result(CLAUDE_MD, outcome)]).stdout.join("\n");

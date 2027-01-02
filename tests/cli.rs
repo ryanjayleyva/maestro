@@ -298,6 +298,25 @@ fn doctor_rejects_dir_as_usage_error() {
 
 const ESC: char = '\x1b';
 
+/// Visible width after removing the ANSI SGR sequences maestro emits.
+fn visible_len(line: &str) -> usize {
+    let mut len = 0;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ESC {
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
 /// Runs maestro with piped streams and no color-related environment, so only
 /// the arguments decide the style.
 fn run(args: &[&str]) -> Output {
@@ -420,7 +439,7 @@ fn color_never_equals_piped_bytes() {
 }
 
 #[test]
-fn color_always_add_has_banner_and_escape_only_on_banner() {
+fn color_always_add_colors_banner_summary_and_next_steps() {
     let dir = TempDir::new();
 
     let output = run(&add_args(dir.path(), &["--color", "always"]));
@@ -433,18 +452,31 @@ fn color_always_add_has_banner_and_escape_only_on_banner() {
     let banner = banner_of(&stdout);
     assert!((1..=6).contains(&banner.len()), "{banner:?}");
     assert!(
-        banner.iter().all(|line| line.len() <= 72 + 16),
+        banner.iter().all(|line| visible_len(line) <= 72),
         "{banner:?}"
     );
-    assert!(stdout.contains(ESC), "banner should carry color");
-    assert!(banner.iter().any(|line| line.contains(ESC)));
+    assert!(
+        banner
+            .iter()
+            .all(|line| line.starts_with("\x1b[1;33m") && line.ends_with("\x1b[0m")),
+        "{banner:?}"
+    );
 
     let rest = after_banner(&stdout);
-    assert!(!rest.contains(ESC), "{rest:?}");
     assert!(!rest.is_empty());
     for file in FILES {
         assert!(rest.contains(&format!("added: {file}")), "{rest}");
     }
+    let escaped: Vec<&str> = rest.lines().filter(|line| line.contains(ESC)).collect();
+    assert_eq!(escaped.len(), 2, "{escaped:?}");
+    assert!(
+        escaped
+            .iter()
+            .all(|line| line.starts_with("\x1b[1m") && line.ends_with("\x1b[0m")),
+        "{escaped:?}"
+    );
+    assert!(rest.contains("\x1b[1mDone:"), "{rest:?}");
+    assert!(rest.contains("\x1b[1mNext steps"), "{rest:?}");
 }
 
 #[test]
@@ -466,7 +498,18 @@ fn color_always_second_run_keeps_skipped_lines_and_print_next_steps() {
     let stdout = text(&output.stdout);
     assert!(stdout.is_ascii(), "{stdout}");
     let rest = after_banner(&stdout);
-    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(
+        rest.contains("\x1b[90m    left unchanged; looks already configured\x1b[0m"),
+        "{rest:?}"
+    );
+    assert!(rest.contains("\x1b[1mDone:"), "{rest:?}");
+    assert!(rest.contains("\x1b[1mNext steps"), "{rest:?}");
+    for line in rest
+        .lines()
+        .filter(|line| line.contains("skipped (exists):"))
+    {
+        assert!(!line.contains(ESC), "{line:?}");
+    }
     for file in FILES {
         assert!(
             rest.contains(&format!("skipped (exists): {file}")),
@@ -526,7 +569,11 @@ fn color_always_failure_stays_on_stderr_without_a_banner() {
     let stderr = text(&output.stderr);
     assert!(stderr.contains("failed:"), "{stderr}");
     assert!(stderr.is_ascii(), "{stderr}");
-    assert!(!stderr.contains(ESC), "{stderr:?}");
+    assert!(
+        stderr.starts_with("\x1b[31mx failed: docs/agent-teams/README.md: "),
+        "{stderr:?}"
+    );
+    assert!(stderr.trim_end().ends_with("\x1b[0m"), "{stderr:?}");
     let stdout = text(&output.stdout);
     assert!(!stdout.contains("failed:"), "{stdout}");
     assert!(stdout.contains("added: CLAUDE.md"), "{stdout}");
@@ -599,10 +646,18 @@ fn doctor_color_always_suggests_installing_only_when_tmux_is_missing() {
     assert_eq!(output.status.code(), Some(1));
     let stdout = text(&output.stdout);
     let rest = after_banner(&stdout);
-    assert!(!rest.contains(ESC), "{rest:?}");
-    assert!(rest.contains("tmux: not found on PATH"), "{rest}");
-    assert!(rest.contains("hint: install tmux"), "{rest}");
-    assert!(rest.contains("Next: install tmux"), "{rest}");
+    assert!(
+        rest.lines()
+            .any(|line| line == "\x1b[31mx tmux: not found on PATH\x1b[0m"),
+        "{rest:?}"
+    );
+    assert!(
+        rest.lines()
+            .any(|line| line == "- session: not inside tmux"),
+        "{rest:?}"
+    );
+    assert!(rest.contains("\x1b[2m> hint: install tmux"), "{rest:?}");
+    assert!(rest.contains("\x1b[2m> Next: install tmux"), "{rest:?}");
 }
 
 #[cfg(unix)]
@@ -1127,7 +1182,16 @@ fn merge_rich_summary_counts_and_stays_truthful() {
     let stdout = text(&output.stdout);
     assert!(stdout.is_ascii(), "{stdout}");
     let rest = after_banner(&stdout);
-    assert!(!rest.contains(ESC), "{rest:?}");
+    assert!(rest.contains("\x1b[1mDone:"), "{rest:?}");
+    assert!(rest.contains("\x1b[1mNext steps"), "{rest:?}");
+    assert!(
+        rest.contains("\x1b[90m    maestro section added"),
+        "{rest:?}"
+    );
+    assert!(
+        rest.contains("\x1b[90m    left unchanged\x1b[0m"),
+        "{rest:?}"
+    );
     assert!(rest.contains("appended: CLAUDE.md"), "{rest}");
     assert!(
         rest.contains("skipped (exists): .claude/settings.local.json"),
@@ -1143,7 +1207,7 @@ fn merge_rich_summary_counts_and_stays_truthful() {
     // Lines that embed the (long) temp dir are exempt from the width bound.
     let dir_text = dir.path().to_str().unwrap();
     for line in rest.lines().filter(|line| !line.contains(dir_text)) {
-        assert!(line.len() <= 72, "{line:?}");
+        assert!(visible_len(line) <= 72, "{line:?}");
     }
 }
 

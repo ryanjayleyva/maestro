@@ -32,6 +32,12 @@ pub fn claude_md_section() -> &'static str {
     section_without_title(contents_of(CLAUDE_MD))
 }
 
+/// The section's heading line, e.g. `## Multi-agent orchestration (...)`.
+/// Derived from the template so detection can never drift from what is installed.
+pub fn claude_md_heading() -> &'static str {
+    claude_md_section().lines().next().unwrap_or_default()
+}
+
 /// The template's `.claude/settings.local.json`, verbatim.
 pub fn settings_json() -> &'static str {
     contents_of(SETTINGS)
@@ -105,6 +111,14 @@ mod tests {
         assert!(section.starts_with("## "));
         assert!(!section.ends_with('\n'));
         assert!(!section.lines().any(|l| l.starts_with("# ")));
+    }
+
+    #[test]
+    fn heading_is_the_first_line_of_the_section() {
+        let heading = claude_md_heading();
+        assert!(heading.starts_with("## "), "{heading}");
+        assert!(!heading.contains('\n'));
+        assert!(claude_md_section().starts_with(heading));
     }
 
     #[test]
